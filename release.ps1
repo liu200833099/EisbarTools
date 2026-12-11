@@ -214,7 +214,7 @@ if (-not $iscc) {
 $issFile = Join-Path $RootDir 'packaging\installer\installer.iss'
 if ($iscc -and (Test-Path -LiteralPath $issFile)) {
     Write-Step "编译 Windows 安装包 ($setupName)"
-    $lzmaThreads = [Math]::Min([Math]::Max(2, [Environment]::ProcessorCount), 8)
+    $lzmaThreads = [Math]::Min([Math]::Max(2, [Environment]::ProcessorCount), 4)
     $innoArgs = @(
         "/O$releaseDir",
         "/DEisbarVersion=$Version",

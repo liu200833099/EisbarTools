@@ -40,10 +40,10 @@ DefaultGroupName=EisbarTools
 DisableProgramGroupPage=yes
 OutputBaseFilename={#Tools3000SetupBaseFilename}
 #ifndef CompressionLevel
-  #define CompressionLevel "lzma2/ultra64"
+  #define CompressionLevel "lzma2/max"
 #endif
 #ifndef LZMABlockThreads
-  #define LZMABlockThreads "8"
+  #define LZMABlockThreads "4"
 #endif
 #ifndef LZMABlockSizeKB
   #define LZMABlockSizeKB "16384"

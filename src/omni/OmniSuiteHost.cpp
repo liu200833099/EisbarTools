@@ -1095,7 +1095,9 @@ void OmniSuiteHost::syncDesktopWidgetState() {
                 m_perfBar.updateConfig(barCfg);
             }
         } else {
-            m_perfBar.destroy();
+            // 必须先通过 updateConfig 同步清空 show_perf/show_battery_pills 再销毁，
+            // 防止后续电池轮询回调 updateBatteries() 读取到陈旧配置重新把卡片拉起
+            m_perfBar.updateConfig(barCfg);
         }
     });
 }
