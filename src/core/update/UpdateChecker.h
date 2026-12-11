@@ -1,0 +1,279 @@
+﻿#pragma once
+
+#include "core/utils/Export.h"
+#include "core/Tools3000Version.h"
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace tools3000::core {
+
+/// 启动期升级更新日志（What's New）展示决策快照
+struct ChangelogLaunchDecision {
+    bool shouldShow = false;
+    bool shouldPersistCurrentVersion = false;
+    std::string previousVersion;
+    std::string currentVersion;
+};
+
+/// UTC 日 / ISO 周 / 月分桶标识（仅存本地日期，零设备 ID）
+struct UtcCalendarBuckets {
+    std::string day;   // YYYY-MM-DD
+    std::string week;  // YYYY-Www (ISO-8601)
+    std::string month; // YYYY-MM
+};
+
+/// 边缘更新缓存网关请求路径与本地去重提交标记
+struct GatewayPingSpec {
+    std::string queryPath; // "/v1/latest" 或 "/v1/latest?v=...&d=0|1&w=0|1&m=0|1[&vu=1&pv=...]"
+    bool countDay = false;
+    bool countWeek = false;
+    bool countMonth = false;
+    bool countVersionUpgrade = false;  // 同 UTC 日内版本升级净迁移标记 (vu=1，不加 DAU)
+    std::string previousDayVersion;    // 同 UTC 日内旧版本号 (pv=X.Y.Z，原子抵消旧版日活桶)
+};
+
+/// 槽 2（/v1/env）低熵静态环境粗桶快照（不含任何版本/OS/语言/架构/模块/设备标识）
+struct EnvInsightSnapshot {
+    std::string diskTopology;  // "ssd" | "hdd" | "mix" | "" (unknown)
+    std::string monitorBucket; // "1" | "2" | "3p"
+    std::string dpiBucket;     // "100" | "125_150" | "175p"
+    std::string ramBucket;     // "le8" | "16" | "32" | "gt32"
+    std::string theme;         // "light" | "dark" | "system"
+    bool elevated = false;
+};
+
+/// 槽 3（/v1/mod）内置模块目录修订号单一事实源（随新增模块/子模块递增，供服务端分母精准统计零稀释）
+inline constexpr int kBuiltinModuleCatalogRev = 2;
+
+/// 槽 3（/v1/mod）稳态内置模块与引擎粗桶快照（满 72h 生效，不含版本/硬件/OS）
+struct ModInsightSnapshot {
+    std::vector<std::string> enabledModuleCodes; // 白名单短码，已去重排序
+    std::string ocrBackend; // "none" | "winml_gpu" | "winml_cpu" | "opencv"
+    std::string indexScale; // "off" | "lt500k" | "500k_2m" | "gt2m"
+    int catalogRev = kBuiltinModuleCatalogRev; // 内置模块目录修订号（随新增内置模块递增，供服务端分母精准统计）
+};
+
+/// Bounded, non-blocking GitHub release checker with verified background auto-download & install.
+class TOOLS3000CORE_API UpdateChecker final {
+public:
+    static UpdateChecker& instance();
+
+    /// Starts a background check. A started check emits `update.result` and `update.state`.
+    bool checkAsync(bool force = false);
+
+    /// Starts downloading the latest verified release asset in the background.
+    bool downloadUpdateAsync();
+
+    /// Launches the verified downloaded installer or in-place portable updater and exits cleanly.
+    bool installDownloadedUpdate(std::string& outError);
+
+    /// Persists the current latestVersion as dismissed and broadcasts badgeVisible = false.
+    bool dismissCurrentUpdate();
+
+    /// Clears any persisted dismissed version so update badges can appear again.
+    void clearDismissedVersion();
+
+    /// Registers a host callback invoked after a verified updater/installer has started,
+    /// allowing the current process to exit gracefully before file replacement begins.
+    void setExitForUpdateCallback(std::function<void()> callback);
+
+    /// Registers a host callback to schedule a zero-thread one-shot retry timer (e.g. WM_TIMER)
+    /// when background auto-download fails due to transient network outage.
+    void setScheduleRetryCallback(std::function<void(uint32_t delayMs)> callback);
+
+    /// Handles periodic timer tick or system resume/unlock: retries pending auto-downloads
+    /// independently of the 4h check cooldown, then performs a regular cooldown-gated check.
+    void onPeriodicTick(bool isSystemResume = false);
+
+    /// Immediately reacts when user toggles auto-check or auto-download in Settings.
+    void onSettingsChanged(bool checkUpdatesEnabled, bool autoDownloadEnabled);
+
+    /// Returns a JSON snapshot string of the latest update & download state.
+    std::string getStateJsonString() const;
+
+    /// Returns a verbatim JSON preview of the exact decoupled gateway URLs & state
+    /// that this installation would send (for Settings -> General -> Privacy transparency UI).
+    /// Strictly read-only: never starts Tools3000_Service.exe or loads OCR models.
+    std::string getPrivacyPingPreviewJsonString() const;
+
+    /// Ensures /app/firstSeenUnix is recorded once for 72h steady-state gating.
+    void ensureFirstSeenTimestampInitialized();
+
+    /// Evaluates whether the offline What's New changelog modal should open on startup.
+    static ChangelogLaunchDecision evaluateChangelogOnStartup(
+        std::string_view currentVersion,
+        std::string_view lastSeenVersion,
+        bool showChangelogOnUpdate);
+
+    /// Initializes in-memory upgrade changelog state once during startup (silent baseline on fresh install).
+    void initializeStartupChangelogState();
+
+    /// Returns JSON payload describing current/previous versions and whether What's New should auto-open.
+    std::string getChangelogStateJsonString() const;
+
+    /// Persists current version as seen in /app/lastSeenVersion and clears pending upgrade prompt state.
+    bool markChangelogSeen();
+
+    /// Returns true if an upgrade was detected on startup and the user has not dismissed What's New yet.
+    bool hasPendingUpgradeChangelog() const;
+
+    void shutdown();
+
+    static const char* currentVersion() noexcept;
+    static constexpr int64_t SteadyStateMinAgeSeconds = 72LL * 3600LL;
+    static constexpr int BuiltinModuleCatalogRev = 2;
+    static UtcCalendarBuckets computeUtcCalendarBuckets(int64_t unixSeconds);
+    static bool parseServerUtcBucketsHeader(std::string_view headerValue, UtcCalendarBuckets& outBuckets);
+    static std::string classifyWindowsOsClass(
+        uint32_t major,
+        uint32_t build,
+        bool isWorkstation,
+        std::string_view productName = {});
+    static bool isValidGatewayOsClass(std::string_view osClass) noexcept;
+    static bool isExcludedExternalOrVirtualBusType(uint32_t busType) noexcept;
+    static bool isDefiniteSsdBusType(uint32_t busType) noexcept;
+    static std::string detectDistributionChannel(const std::filesystem::path& exeDir, bool isPortable);
+    static std::string normalizeGatewayLangCode(std::string_view rawLangTag);
+    static GatewayPingSpec buildGatewayLatestRequest(
+        std::string_view currentVersion,
+        std::string_view arch,
+        std::string_view osClass,
+        std::string_view uiLang,
+        std::string_view pkgChannel,
+        bool allowAnonymousPing,
+        const UtcCalendarBuckets& todayBuckets,
+        std::string_view lastPingDay,
+        std::string_view lastPingWeek,
+        std::string_view lastPingMonth,
+        std::string_view lastPingDayVersion = {},
+        std::string_view osPrimaryLang = {});
+    static std::string classifyDiskTopology(bool hasSsd, bool hasHdd);
+    static std::string classifyMonitorCountBucket(int monitorCount);
+    static std::string classifyDpiScaleBucket(int maxDpiPercent);
+    static std::string classifyRamBucket(uint64_t totalPhysBytes);
+    static std::string classifyIndexScaleBucket(bool searchEnabled, uint64_t totalRecords);
+    static std::string normalizeOcrBackendBucket(std::string_view rawBackend);
+    static bool isSteadyStateReached(int64_t nowUnix, int64_t firstSeenUnix) noexcept;
+    static int64_t steadyStateRemainingSeconds(int64_t nowUnix, int64_t firstSeenUnix) noexcept;
+    static int64_t resolveInitialFirstSeenUnix(int64_t nowUnix, int64_t configCreatedUnix) noexcept;
+    static std::string buildGatewayEnvRequest(const EnvInsightSnapshot& env, bool allowAnonymousPing);
+    static std::string buildGatewayModRequest(
+        const ModInsightSnapshot& mod,
+        bool allowAnonymousPing,
+        bool catalogUpgradeOnly = false);
+    /// 检测当前进程是否处于自动化测试、E2E 沙盒或 CI 环境（用于抑制自动外联与匿名计数污染）
+    static bool isAutomatedTestEnvironment() noexcept;
+    /// 自动检查更新冷却策略单一事实源：
+    /// - 上次检查成功：间隔 4 小时（低打扰且快速响应高频发版）；
+    /// - 上次检查因断网/异常失败：缩短至 30 分钟短重试，网络恢复后尽快补查。
+    static constexpr int64_t AutomaticSuccessIntervalSeconds = 4 * 60 * 60;
+    static constexpr int64_t AutomaticFailureRetrySeconds = 30 * 60;
+    static constexpr uint32_t PeriodicCheckTickMs = 30 * 60 * 1000;
+    static constexpr uint32_t ResumeCheckDelayMs = 20 * 1000;
+    static constexpr int MaxAutoDownloadRetries = 4;
+    static int64_t computeDownloadRetryDelaySeconds(int consecutiveFailures) noexcept;
+    static bool shouldRetryAutoDownload(
+        bool autoDownloadEnabled,
+        std::string_view status,
+        bool hasUpdate,
+        bool dismissed,
+        int consecutiveFailures,
+        int64_t nowUnix,
+        int64_t nextRetryUnix,
+        bool ignoreBackoff = false) noexcept;
+    /// 解析 HTTP 206 Content-Range 响应头（格式: "bytes <start>-<end>/<total>"）
+    static bool parseContentRangeHeader(
+        std::string_view headerValue,
+        uint64_t& outStart,
+        uint64_t& outEnd,
+        uint64_t& outTotal) noexcept;
+    static bool shouldRunAutomaticCheck(
+        int64_t nowUnix,
+        int64_t lastAttemptUnix,
+        int64_t lastSuccessUnix) noexcept;
+    /// 强校验边缘网关响应（防域名到期停放页或第三方抢注伪造 JSON，未通过时自动静默回退 GitHub 官方源）
+    static bool isTrustedGatewayReleasePayload(std::string_view jsonBody);
+    static bool isNewerVersion(std::string_view candidate, std::string_view current);
+    static bool isTrustedReleaseDownloadUrl(std::string_view url) noexcept;
+    static std::string parseReleaseTagFromRedirectLocation(std::string_view location);
+    static std::string parseLatestVersionFromScoopManifest(std::string_view manifestJson);
+    static std::string buildStandardReleaseAssetName(std::string_view version, bool portableMode, bool arm64);
+    static std::string extractExpectedSha256ForAsset(std::string_view sha256SumsBody, std::string_view assetName);
+    static std::string formatReleaseNotesSummary(std::string_view rawNotes, size_t maxBytes = 600);
+    static bool isPortableDirectory(const std::filesystem::path& exeDir) noexcept;
+    static std::wstring buildInstallerParameters();
+    static std::wstring buildInstallerParametersForDir(const std::filesystem::path& installDir);
+    static std::wstring buildPortableUpdaterScript(
+        const std::filesystem::path& zipPath,
+        const std::filesystem::path& targetDir,
+        const std::filesystem::path& logFilePath,
+        uint32_t parentPid,
+        bool relaunchAfterUpdate = true);
+    static bool launchPortableInPlaceUpdater(
+        const std::filesystem::path& zipPath,
+        const std::filesystem::path& targetDir,
+        uint32_t parentPid,
+        std::string& outError,
+        bool relaunchAfterUpdate = true,
+        std::filesystem::path* outScriptPath = nullptr);
+
+private:
+    struct UpdateStateSnapshot {
+        std::string status = "idle"; // idle | checking | available | downloading | readyToInstall | upToDate | unavailable | error
+        bool hasUpdate = false;
+        bool isPortable = false;
+        std::string currentVersion = UpdateChecker::currentVersion();
+        std::string latestVersion;
+        std::string releaseUrl;
+        std::string releaseNotes;
+        std::string assetName;
+        std::string downloadUrl;
+        std::string checksumUrl;
+        uint64_t assetSize = 0;
+        uint64_t downloadedBytes = 0;
+        int progress = 0;
+        std::string downloadedFilePath;
+        std::string error;
+    };
+
+    UpdateChecker() = default;
+    ~UpdateChecker();
+    UpdateChecker(const UpdateChecker&) = delete;
+    UpdateChecker& operator=(const UpdateChecker&) = delete;
+
+    void workerMain(std::stop_token stopToken, bool autoDownloadIfAvailable);
+    void sendDecoupledMonthlyInsights(std::stop_token stopToken, const UtcCalendarBuckets& todayBuckets);
+    void downloadWorkerMain(std::stop_token stopToken, bool isAutoTriggered);
+    bool startDownloadInternal(bool isAutoTriggered);
+    void broadcastStateLocked(bool emitLegacyResult, bool emitToast);
+
+    std::mutex m_workerMutex;
+    std::mutex m_requestMutex;
+    mutable std::mutex m_stateMutex;
+    std::jthread m_worker;
+    std::jthread m_downloadWorker;
+    void* m_activeRequest = nullptr;
+    void* m_activeDownloadRequest = nullptr;
+    UpdateStateSnapshot m_state;
+    bool m_pendingUpgradeChangelog = false;
+    std::string m_changelogPreviousVersion;
+    std::function<void()> m_exitForUpdateCallback;
+    std::function<void(uint32_t)> m_scheduleRetryCallback;
+    int m_autoDownloadFailures = 0;
+    int64_t m_nextAutoDownloadRetryUnix = 0;
+    std::string m_downloadRetryVersion;
+    std::atomic<bool> m_busy{false};
+    std::atomic<bool> m_downloading{false};
+    std::atomic<bool> m_launchingInstaller{false};
+    std::atomic<bool> m_stopping{false};
+};
+
+}  // namespace tools3000::core

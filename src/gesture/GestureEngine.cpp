@@ -1,0 +1,3625 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// GestureEngine.cpp — 手势引擎实现
+// ─────────────────────────────────────────────────────────────────────────────
+
+#include "gesture/GestureEngine.h"
+#include "gesture/BuiltinCommands.h"
+#include "gesture/GestureDispatchWorker.h"
+#include "gesture/GestureTrailOverlay.h"
+#include "gesture/GestureInputPolicy.h"
+#include "gesture/MonitorBrightnessController.h"
+#include "core/logger/Logger.h"
+#include "core/i18n/UiI18n.h"
+#include "core/utils/DpiUtils.h"
+#include "core/utils/TraceId.h"
+#include "core/utils/UiThreadJoin.h"
+#include "core/utils/VirtualDesktopController.h"
+#include "core/utils/WinUtils.h"
+#include "core/config/ConfigManager.h"
+#include "core/events/EventBus.h"
+#include "core/events/MainThreadDispatcher.h"
+#include "core/hotkey/MouseHook.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+#include <timeapi.h>
+
+#pragma comment(lib, "winmm.lib")
+
+namespace tools3000::gesture {
+
+namespace {
+
+std::optional<GestureMapping> lookupProfileMapping(
+    const std::optional<GestureProfile>& profile,
+    const std::optional<GestureProfile>& fallback,
+    const std::string& code) {
+    if (code.empty()) return std::nullopt;
+    if (profile) {
+        if (auto mapping = profile->findMapping(code); mapping && mapping->enabled) {
+            return mapping;
+        }
+    }
+    if (fallback && (!profile || profile->name() != "default")) {
+        if (auto mapping = fallback->findMapping(code); mapping && mapping->enabled) {
+            return mapping;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<GestureMapping> lookupGestureMapping(
+    const std::optional<GestureProfile>& profile,
+    const std::optional<GestureProfile>& fallback,
+    const std::string& fullCode,
+    const std::string& bareCode,
+    bool allowBareFallback = false) {
+    if (fullCode == bareCode) {
+        return lookupProfileMapping(profile, fallback, bareCode);
+    }
+    if (auto mapping = lookupProfileMapping(profile, fallback, fullCode)) {
+        return mapping;
+    }
+    // 严格隔离触发键/修饰键/屏幕边缘前缀：未命中完整编码时默认返回空，
+    // 彻底杜绝中键/侧键/左键/Ctrl/Alt/Shift 未绑定时串台触发右键裸手势；
+    // 仅在显式单键替代模式 (allowBareFallback == true) 下回退裸编码。
+    if (!allowBareFallback) {
+        return std::nullopt;
+    }
+    return lookupProfileMapping(profile, fallback, bareCode);
+}
+
+std::string toUpperAscii(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char ch : text) {
+        out.push_back(static_cast<char>(std::toupper(ch)));
+    }
+    return out;
+}
+
+constexpr double kLeadingInertiaMaxPx = 38.0;
+constexpr double kLeadingInertiaMaxRatio = 0.28;
+constexpr double kLeadingInertiaMinSecondSegPx = 60.0;
+
+struct ResolvedGestureMatch {
+    std::optional<GestureMapping> mapping;
+    std::string matchedCode;
+    bool isLeadingInertiaTrim = false;
+    std::string trimmedCode;
+    double trimmedLeadingLen = 0.0;
+    bool isShapeFallback = false;
+    int shapeSimilarity = 0;
+    ShapeMatchDiagnostics shapeDiag;
+};
+
+std::vector<ShapeMatchCandidate> collectShapeMatchCandidates(
+    const std::optional<GestureProfile>& profile,
+    const std::optional<GestureProfile>& fallback,
+    const std::string& requiredPrefix) {
+    std::vector<ShapeMatchCandidate> out;
+    std::unordered_set<std::string> seenCodes;
+    const std::string reqPrefixUpper = toUpperAscii(requiredPrefix);
+
+    auto scanProfile = [&](const GestureProfile& prof) {
+        for (const auto& mapping : prof.getMappings()) {
+            const std::string codeUpper = toUpperAscii(mapping.gestureCode);
+            // 保持活跃 Profile 优先级：即便活跃 Profile 显式禁用了该编码，也阻止 fallback 同编码复活
+            if (!seenCodes.insert(codeUpper).second) {
+                continue;
+            }
+            if (!mapping.enabled) {
+                continue;
+            }
+            const size_t plusPos = codeUpper.rfind('+');
+            const std::string prefixUpper =
+                (plusPos == std::string::npos) ? std::string{} : codeUpper.substr(0, plusPos + 1);
+            const std::string bareUpper =
+                (plusPos == std::string::npos) ? codeUpper : codeUpper.substr(plusPos + 1);
+            if (bareUpper.empty() || bareUpper == "WHEELUP" || bareUpper == "WHEELDOWN" || bareUpper == "CLICK") {
+                continue;
+            }
+            if (prefixUpper != reqPrefixUpper) {
+                continue;
+            }
+            if (codeToDirections(bareUpper).empty()) {
+                continue;
+            }
+            out.push_back(ShapeMatchCandidate{mapping.gestureCode, bareUpper});
+        }
+    };
+
+    if (profile) {
+        scanProfile(*profile);
+    }
+    if (fallback && (!profile || profile->name() != "default")) {
+        scanProfile(*fallback);
+    }
+    return out;
+}
+
+ProfileRecognitionHints computeProfileRecognitionHints(
+    const std::optional<GestureProfile>& profile,
+    const std::optional<GestureProfile>& fallback,
+    const std::string& requiredPrefix,
+    bool allowBareFallback = false) {
+    ProfileRecognitionHints hints{};
+    std::unordered_set<std::string> seenCodes;
+    const std::string reqPrefixUpper = toUpperAscii(requiredPrefix);
+
+    auto scanProfile = [&](const GestureProfile& prof) {
+        for (const auto& mapping : prof.getMappings()) {
+            const std::string codeUpper = toUpperAscii(mapping.gestureCode);
+            // 保持活跃 Profile 优先级：活跃 Profile 显式禁用的编码不得由 fallback 复活
+            if (!seenCodes.insert(codeUpper).second) {
+                continue;
+            }
+            if (!mapping.enabled) {
+                continue;
+            }
+            const size_t plusPos = codeUpper.rfind('+');
+            const std::string prefixUpper =
+                (plusPos == std::string::npos) ? std::string{} : codeUpper.substr(0, plusPos + 1);
+            const std::string bareUpper =
+                (plusPos == std::string::npos) ? codeUpper : codeUpper.substr(plusPos + 1);
+            if (bareUpper.empty() || bareUpper == "WHEELUP" || bareUpper == "WHEELDOWN" || bareUpper == "CLICK") {
+                continue;
+            }
+            if (prefixUpper != reqPrefixUpper && !(allowBareFallback && prefixUpper.empty())) {
+                continue;
+            }
+            for (Direction d : codeToDirections(bareUpper)) {
+                hints.activeDiagonalMask |= ProfileRecognitionHints::bitForDiagonal(d);
+            }
+        }
+    };
+
+    if (profile) {
+        scanProfile(*profile);
+    }
+    if (fallback && (!profile || profile->name() != "default")) {
+        scanProfile(*fallback);
+    }
+    return hints;
+}
+
+ResolvedGestureMatch resolveGestureMappingWithShapeFallback(
+    const std::optional<GestureProfile>& profile,
+    const std::optional<GestureProfile>& fallback,
+    const std::string& fullCode,
+    const std::string& bareCode,
+    const std::string& requiredPrefix,
+    const std::vector<TrackPoint>& rawPoints,
+    int shapeThresholdPercent,
+    int minSegDist,
+    const std::vector<RecognizedSegmentInfo>* simplifiedSegments = nullptr,
+    double dpiScale = 1.0,
+    const std::vector<CompiledShapeTemplate>* compiledPrimaryTemplates = nullptr,
+    const std::vector<CompiledShapeTemplate>* compiledBareTemplates = nullptr,
+    bool allowBareFallback = false) {
+    ResolvedGestureMatch resolved;
+    if (!bareCode.empty()) {
+        resolved.mapping = lookupGestureMapping(profile, fallback, fullCode, bareCode, allowBareFallback);
+        if (resolved.mapping) {
+            resolved.matchedCode = resolved.mapping->gestureCode;
+            return resolved;
+        }
+    }
+
+    const double s = std::clamp(std::isfinite(dpiScale) ? dpiScale : 1.0, 1.0, 4.0);
+
+    // 第 2 级：高速连划起笔微惯性回拉裁噪（如连续关标签时复位未刹住产生极短 L + 长 D + R -> D-R）；
+    // 仅在完整编码未命中时触发，绝不干扰已绑定的完整三段手势（如正 C L-D-R）。
+    if (simplifiedSegments && simplifiedSegments->size() >= 3) {
+        const auto& seg0 = (*simplifiedSegments)[0];
+        const auto& seg1 = (*simplifiedSegments)[1];
+        if (seg0.length > 0.0 &&
+            seg0.length <= kLeadingInertiaMaxPx * s &&
+            seg1.length >= kLeadingInertiaMinSecondSegPx * s &&
+            seg0.length <= seg1.length * kLeadingInertiaMaxRatio) {
+            std::vector<Direction> trimmedDirs;
+            trimmedDirs.reserve(simplifiedSegments->size() - 1);
+            for (size_t i = 1; i < simplifiedSegments->size(); ++i) {
+                trimmedDirs.push_back((*simplifiedSegments)[i].dir);
+            }
+            const std::string trimmedBare = directionsToCode(trimmedDirs);
+            if (!trimmedBare.empty()) {
+                if (auto mapping = lookupGestureMapping(
+                        profile, fallback, requiredPrefix + trimmedBare, trimmedBare, allowBareFallback)) {
+                    resolved.mapping = std::move(mapping);
+                    resolved.matchedCode = resolved.mapping->gestureCode;
+                    resolved.isLeadingInertiaTrim = true;
+                    resolved.trimmedCode = trimmedBare;
+                    resolved.trimmedLeadingLen = seg0.length;
+                    return resolved;
+                }
+            }
+        }
+    }
+
+    if (shapeThresholdPercent >= 100 || rawPoints.size() < 2) {
+        return resolved;
+    }
+
+    auto tryCompiled = [&](const std::vector<CompiledShapeTemplate>& templates) -> bool {
+        if (templates.empty()) return false;
+        ShapeMatchDiagnostics diag{};
+        const auto best = matchBestCompiledGestureShape(
+            rawPoints, templates, shapeThresholdPercent, minSegDist, &diag, s);
+        if (diag.top1Percent > resolved.shapeDiag.top1Percent) {
+            resolved.shapeDiag = diag;
+        }
+        if (!best) return false;
+        if (auto mapping = lookupProfileMapping(profile, fallback, best->code)) {
+            resolved.mapping = std::move(mapping);
+            resolved.matchedCode = best->code;
+            resolved.isShapeFallback = true;
+            resolved.shapeSimilarity = best->similarityPercent;
+            resolved.shapeDiag = diag;
+            return true;
+        }
+        return false;
+    };
+
+    auto tryPrefix = [&](const std::string& prefix) -> bool {
+        const auto candidates = collectShapeMatchCandidates(profile, fallback, prefix);
+        if (candidates.empty()) return false;
+        ShapeMatchDiagnostics diag{};
+        const auto best = matchBestGestureShape(rawPoints, candidates, shapeThresholdPercent, minSegDist, &diag, s);
+        if (diag.top1Percent > resolved.shapeDiag.top1Percent) {
+            resolved.shapeDiag = diag;
+        }
+        if (!best) return false;
+        if (auto mapping = lookupProfileMapping(profile, fallback, best->code)) {
+            resolved.mapping = std::move(mapping);
+            resolved.matchedCode = best->code;
+            resolved.isShapeFallback = true;
+            resolved.shapeSimilarity = best->similarityPercent;
+            resolved.shapeDiag = diag;
+            return true;
+        }
+        return false;
+    };
+
+    if (compiledPrimaryTemplates) {
+        if (tryCompiled(*compiledPrimaryTemplates)) {
+            return resolved;
+        }
+    } else if (tryPrefix(requiredPrefix)) {
+        return resolved;
+    }
+
+    // 仅在显式单键替代模式 (allowBareFallback == true) 下才允许裸方向形状模板兜底，杜绝中键/侧键/左键跨键串台
+    if (allowBareFallback) {
+        if (compiledBareTemplates) {
+            tryCompiled(*compiledBareTemplates);
+        } else {
+            tryPrefix("");
+        }
+    }
+    return resolved;
+}
+
+RecognizerConfig sanitizeRecognizerConfig(RecognizerConfig cfg) noexcept {
+    cfg.minSegmentDistance = std::clamp(cfg.minSegmentDistance, 5, 200);
+    cfg.samplingInterval = std::clamp(cfg.samplingInterval, 1, 32);
+    if (!std::isfinite(cfg.angleToleranceDeg)) {
+        cfg.angleToleranceDeg = 22.5;
+    } else {
+        cfg.angleToleranceDeg = std::clamp(cfg.angleToleranceDeg, 5.0, 45.0);
+    }
+    cfg.maxDirections = std::clamp(cfg.maxDirections, 1, 15);
+    return cfg;
+}
+
+bool isRemoteOrVmClientWindow(HWND rootHwnd) {
+    if (!rootHwnd || !IsWindow(rootHwnd)) {
+        return false;
+    }
+    const std::string exeLower = tools3000::core::WinUtils::toLower(
+        tools3000::core::WinUtils::getProcessNameFromWindow(rootHwnd));
+    if (exeLower.empty()) {
+        return false;
+    }
+
+    // 专用远程桌面与虚拟机客户机视口宿主：窗口内右键须 0ms 原生直通远端系统
+    static constexpr std::string_view kDedicatedRemoteVmExes[] = {
+        "mstsc.exe",
+        "msrdc.exe",
+        "msrdcw.exe",
+        "vmware-vmx.exe",
+        "vmware-remotemks.exe",
+        "vmware-view.exe",
+        "virtualboxvm.exe",
+        "vmconnect.exe",
+        "parsec.exe",
+        "moonlight.exe",
+        "wfica32.exe",
+        "cdviewer.exe",
+        "qemu-system-x86_64.exe",
+        "qemu-system-aarch64.exe",
+    };
+    for (const auto candidate : kDedicatedRemoteVmExes) {
+        if (exeLower == candidate) {
+            return true;
+        }
+    }
+
+    // 综合管理控制台与远控客户端：最大化、全屏或占据显示器 >=85% 面积时视作沉浸会话窗口
+    static constexpr std::string_view kHybridRemoteVmExes[] = {
+        "vmware.exe",
+        "virtualbox.exe",
+        "anydesk.exe",
+        "teamviewer.exe",
+        "todesk.exe",
+        "sunloginclient.exe",
+    };
+    bool matchedHybrid = false;
+    for (const auto candidate : kHybridRemoteVmExes) {
+        if (exeLower == candidate) {
+            matchedHybrid = true;
+            break;
+        }
+    }
+    if (!matchedHybrid) {
+        return false;
+    }
+    if (IsZoomed(rootHwnd) || tools3000::core::WinUtils::isWindowFullscreen(rootHwnd)) {
+        return true;
+    }
+    RECT winRect{};
+    if (!GetWindowRect(rootHwnd, &winRect)) {
+        return false;
+    }
+    HMONITOR mon = MonitorFromWindow(rootHwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) {
+        return false;
+    }
+    const int64_t winArea = static_cast<int64_t>((std::max)(0L, winRect.right - winRect.left)) *
+                            static_cast<int64_t>((std::max)(0L, winRect.bottom - winRect.top));
+    const int64_t monArea = static_cast<int64_t>((std::max)(1L, mi.rcMonitor.right - mi.rcMonitor.left)) *
+                            static_cast<int64_t>((std::max)(1L, mi.rcMonitor.bottom - mi.rcMonitor.top));
+    return winArea * 100 >= monArea * 85;
+}
+
+bool isTriggerDisabledInProfile(
+    const std::optional<GestureProfile>& profile,
+    const std::optional<GestureProfile>& fallback,
+    MouseEventType triggerDown,
+    ScreenEdgeZone edgeZone) {
+    if (!profile || edgeZone != ScreenEdgeZone::None) {
+        return false;
+    }
+    const char* key = triggerKeyForDownEvent(triggerDown);
+    if (!key || key[0] == '\0') {
+        return false;
+    }
+    const TriggerModeState state = profile->getTriggerState(key);
+    if (state == TriggerModeState::Disabled) {
+        return true;
+    }
+    if (state == TriggerModeState::Enabled) {
+        return false;
+    }
+    return fallback && profile->name() != "default" &&
+           fallback->getTriggerState(key) == TriggerModeState::Disabled;
+}
+
+bool isProfileTriggerKeyEnabled(
+    const std::optional<GestureProfile>& profile,
+    const std::optional<GestureProfile>& fallback,
+    const char* key) {
+    if (!key || key[0] == '\0') {
+        return false;
+    }
+    if (profile) {
+        const TriggerModeState st = profile->getTriggerState(key);
+        if (st == TriggerModeState::Enabled) return true;
+        if (st == TriggerModeState::Disabled) return false;
+    }
+    if (fallback && (!profile || profile->name() != "default")) {
+        return fallback->getTriggerState(key) == TriggerModeState::Enabled;
+    }
+    return false;
+}
+
+bool isEdgeMiddleClickEnabledInProfile(
+    const std::optional<GestureProfile>& profile,
+    const std::optional<GestureProfile>& fallback,
+    ScreenEdgeZone edgeZone) {
+    return isProfileTriggerKeyEnabled(profile, fallback, edgeMiddleClickTriggerKeyForZone(edgeZone));
+}
+
+bool isEdgeMiddleSlideEnabledInProfile(
+    const std::optional<GestureProfile>& profile,
+    const std::optional<GestureProfile>& fallback,
+    ScreenEdgeZone edgeZone) {
+    if (edgeZone == ScreenEdgeZone::None) {
+        return false;
+    }
+    if (isProfileTriggerKeyEnabled(profile, fallback, edgeSlideTriggerKeyForZone(edgeZone))) {
+        return true;
+    }
+    if (edgeZone == ScreenEdgeZone::Top &&
+        isProfileTriggerKeyEnabled(profile, fallback, "edge_top_middle")) {
+        return true;
+    }
+    return false;
+}
+
+bool isEdgeMiddleClickOnlySession(
+    const std::optional<GestureProfile>& profile,
+    const std::optional<GestureProfile>& fallback,
+    MouseEventType triggerDown,
+    ScreenEdgeZone edgeZone) {
+    if (triggerDown != MouseEventType::MiddleDown || edgeZone == ScreenEdgeZone::None) {
+        return false;
+    }
+    if (profile || fallback) {
+        return isEdgeMiddleClickEnabledInProfile(profile, fallback, edgeZone) &&
+               !isEdgeMiddleSlideEnabledInProfile(profile, fallback, edgeZone);
+    }
+    const uint32_t mask = MouseHook::instance().activeTriggerMask();
+    return isEdgeMiddleClickAllowed(mask, edgeZone) && !isEdgeMiddleSlideAllowed(mask, edgeZone);
+}
+
+std::optional<GestureMapping> lookupExactEdgeClickMapping(
+    const std::optional<GestureProfile>& profile,
+    const std::optional<GestureProfile>& fallback,
+    const std::string& fullCode) {
+    if (fullCode.empty()) {
+        return std::nullopt;
+    }
+    if (profile) {
+        if (auto mapping = profile->findMapping(fullCode)) {
+            return mapping->enabled ? mapping : std::nullopt;
+        }
+    }
+    if (fallback && (!profile || profile->name() != "default")) {
+        if (auto mapping = fallback->findMapping(fullCode)) {
+            return mapping->enabled ? mapping : std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+bool matchesConfiguredExceptionRule(HWND target) {
+    if (!target) {
+        return false;
+    }
+    auto exceptions = tools3000::core::ConfigManager::instance().get<nlohmann::json>(
+        "/gesture/exceptions", nlohmann::json::array());
+    if (!exceptions.is_array() || exceptions.empty()) {
+        return false;
+    }
+    const std::string exeName = tools3000::core::WinUtils::getProcessNameFromWindow(target);
+    const std::string className = tools3000::core::WinUtils::wstringToUtf8(
+        tools3000::core::WinUtils::getWindowClassName(target));
+    const auto normalizedExe = tools3000::core::WinUtils::toLower(exeName);
+    for (const auto& rule : exceptions) {
+        if (!rule.is_object()) continue;
+        const std::string ruleType = rule.value("type", "");
+        const std::string ruleValue = rule.value("value", "");
+        if (ruleType == "process" &&
+            normalizedExe == tools3000::core::WinUtils::toLower(ruleValue)) {
+            return true;
+        }
+        if (ruleType == "class" && className == ruleValue) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+GestureEngine& GestureEngine::instance() {
+    static GestureEngine inst;
+    return inst;
+}
+
+GestureEngine::GestureEngine() {
+    // 同步识别器默认最小段距离为 24px（单一事实源，与 m_minSegmentDistance 对齐）
+    auto cfg = m_recognizer.config();
+    cfg.minSegmentDistance = m_minSegmentDistance.load(std::memory_order_relaxed);
+    m_recognizer.setConfig(cfg);
+    m_pendingTrailPoints.reserve(64);
+
+    // 创建默认 Profile 与特殊目标专属 Profile
+    m_profiles["default"] = GestureProfile::createDefaultGlobal();
+    m_profiles["browser"] = GestureProfile::createBrowserProfile();
+    m_profiles["special_desktop"] = GestureProfile::createDesktopProfile();
+    m_profiles["special_taskbar"] = GestureProfile::createTaskbarProfile();
+}
+
+bool GestureEngine::start() {
+    if (m_running.load(std::memory_order_acquire)) {
+        return true;
+    }
+    tools3000::core::TraceId::Scope scope;
+    // 保持全生命周期 1ms 系统时钟精度：经实机对比验证，在 CPU 100% 满载高压下，
+    // 常驻 timeBeginPeriod(1) 是保障手势首帧 0 断线、与 WGestures 2 同级绝对跟手的关键防线。
+    if (!m_timerPeriodActive) {
+        m_timerPeriodActive = (timeBeginPeriod(1) == TIMERR_NOERROR);
+    }
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+
+    if (!m_actionWorker.joinable()) {
+        m_actionWorker = std::jthread(
+            [this](std::stop_token token) { actionWorkerLoop(token); });
+    }
+    if (!m_contextWorker.joinable()) {
+        m_contextWorker = std::jthread(
+            [this](std::stop_token token) { contextWorkerLoop(token); });
+    }
+    if (!m_watchdogWorker.joinable()) {
+        m_watchdogWorker = std::jthread(
+            [this](std::stop_token token) { watchdogWorkerLoop(token); });
+    }
+
+    // 安装鼠标钩子与启动异步分发工作线程 (1000Hz 零阻塞无锁分发)
+    auto& hook = MouseHook::instance();
+    // 生产环境严禁注册同步回调，彻底切断 WH_MOUSE_LL 钩子线程上的双重派发与互斥锁竞争
+    hook.setEventCallback(nullptr);
+    hook.setFaultCallback([this]() { cancelActiveGesture(); });
+
+    GestureDispatchWorker::instance().start();
+
+    if (!hook.install()) {
+        LOG_ERROR("手势引擎启动失败: 无法安装鼠标钩子");
+        hook.setBypassHook(false);
+        GestureDispatchWorker::instance().stop();
+        if (m_watchdogWorker.joinable()) {
+            m_watchdogWorker.request_stop();
+            m_watchdogCv.notify_all();
+            tools3000::core::joinWorkerWhilePumpingSentMessages(m_watchdogWorker);
+        }
+        if (m_actionWorker.joinable()) {
+            m_actionWorker.request_stop();
+            m_actionCv.notify_all();
+            tools3000::core::joinWorkerWhilePumpingSentMessages(m_actionWorker);
+        }
+        if (m_contextWorker.joinable()) {
+            m_contextWorker.request_stop();
+            m_contextCv.notify_all();
+            tools3000::core::joinWorkerWhilePumpingSentMessages(m_contextWorker);
+        }
+        if (m_timerPeriodActive) {
+            timeEndPeriod(1);
+            m_timerPeriodActive = false;
+        }
+        return false;
+    }
+    hook.setPaused(m_paused.load(std::memory_order_acquire) || !m_enabled.load(std::memory_order_acquire));
+    syncTriggerMask();
+    refreshForegroundBypass();
+    installForegroundWatch();
+
+    // 初始化手势轨迹覆盖层
+    auto& trail = GestureTrailOverlay::instance();
+    if (!trail.initialize(GetModuleHandleW(nullptr))) {
+        m_trailVisible = false;
+        m_showActionHint = false;
+        LOG_WARN("手势轨迹覆盖层不可用，手势识别与动作执行将继续运行");
+    } else {
+        trail.setDrawTrailLine(m_trailVisible.load());
+        trail.setFadeEnabled(m_trailFadeEnabled.load());
+        trail.setShowActionHint(m_showActionHint.load());
+    }
+
+    m_state = GestureState::Idle;
+    m_running.store(true, std::memory_order_release);
+    const auto defaultProfile = getProfile("default");
+    const auto browserProfile = getProfile("browser");
+    LOG_INFO("手势引擎已启动, 默认Profile手势数={}, 浏览器Profile手势数={}",
+             defaultProfile ? defaultProfile->getMappings().size() : 0,
+             browserProfile ? browserProfile->getMappings().size() : 0);
+    return true;
+}
+
+void GestureEngine::stop() {
+    uninstallForegroundWatch();
+    GestureDispatchWorker::instance().stop();
+    auto& hook = MouseHook::instance();
+    hook.setBypassHook(false);
+    hook.setIsTracking(false);
+    hook.setFaultCallback(nullptr);
+    hook.setEventCallback(nullptr);
+    hook.uninstall();
+    if (m_watchdogWorker.joinable()) {
+        m_watchdogWorker.request_stop();
+        m_watchdogCv.notify_all();
+        tools3000::core::joinWorkerWhilePumpingSentMessages(m_watchdogWorker);
+    }
+    if (m_actionWorker.joinable()) {
+        m_actionWorker.request_stop();
+        m_actionCv.notify_all();
+        LOG_DEBUG("Gesture shutdown: waiting for action worker");
+        tools3000::core::joinWorkerWhilePumpingSentMessages(m_actionWorker);
+        LOG_DEBUG("Gesture shutdown: action worker stopped");
+    }
+    if (m_contextWorker.joinable()) {
+        m_contextWorker.request_stop();
+        m_contextCv.notify_all();
+        tools3000::core::joinWorkerWhilePumpingSentMessages(m_contextWorker);
+    }
+    {
+        std::lock_guard lock(m_actionMutex);
+        m_actionQueue.clear();
+    }
+    {
+        std::lock_guard lock(m_bypassEvalMutex);
+        m_lastBypassEvalHwnd = nullptr;
+        m_lastBypassEvalRect = {0, 0, 0, 0};
+    }
+    GestureTrailOverlay::instance().shutdown();
+    m_state = GestureState::Idle;
+    {
+        std::lock_guard lock(m_integrityWarnMutex);
+        m_warnedIntegrityPids.clear();
+    }
+    if (m_timerPeriodActive) {
+        timeEndPeriod(1);
+        m_timerPeriodActive = false;
+    }
+    m_running.store(false, std::memory_order_release);
+    LOG_INFO("手势引擎已停止");
+}
+
+void CALLBACK GestureEngine::foregroundWinEventProc(
+    HWINEVENTHOOK, DWORD event, HWND hwnd, LONG, LONG, DWORD, DWORD) {
+    if (event != EVENT_SYSTEM_FOREGROUND || !hwnd) return;
+    auto& inst = instance();
+    inst.refreshForegroundBypass(hwnd);
+    inst.inspectForegroundIntegrity(hwnd);
+}
+
+void GestureEngine::refreshForegroundBypass(HWND fgHwnd) {
+    if (!m_enabled.load(std::memory_order_acquire) ||
+        m_paused.load(std::memory_order_acquire) ||
+        m_recordingMode.load(std::memory_order_acquire)) {
+        MouseHook::instance().setBypassHook(false);
+        return;
+    }
+
+    // 无论当前是否存在常规前台窗口（或前台恰为自身透明浮层），均优先同步任务栏 0ms 放行态，
+    // 确保设置页修改任务栏 Profile / ScopeRules 后立即可观测生效，不被无前台早退跳过。
+    syncTaskbarBypass();
+
+    HWND candidate = fgHwnd ? fgHwnd : GetForegroundWindow();
+    if (!candidate || !IsWindow(candidate)) {
+        MouseHook::instance().setBypassHook(false);
+        std::lock_guard lock(m_bypassEvalMutex);
+        m_lastBypassEvalHwnd = nullptr;
+        m_lastBypassEvalRect = {0, 0, 0, 0};
+        return;
+    }
+
+    HWND root = GetAncestor(candidate, GA_ROOT);
+    if (!root) {
+        root = candidate;
+    }
+
+    wchar_t cls[256] = {};
+    GetClassNameW(root, cls, 256);
+    if (isGesturePassThroughClassName(cls)) {
+        RECT passThroughRect{0, 0, 0, 0};
+        GetWindowRect(root, &passThroughRect);
+        std::lock_guard lock(m_bypassEvalMutex);
+        m_lastBypassEvalHwnd = root;
+        m_lastBypassEvalRect = passThroughRect;
+        return;
+    }
+
+    bool bypass = false;
+    uint32_t bypassButtonMask = 0;
+    bool fullscreenBypass = false;
+    bool bypassFromRemoteVm = false;
+
+    if (isGestureExemptInteractiveClassName(cls)) {
+        bypass = true;
+        fullscreenBypass = true;
+    } else {
+        if (m_autoBypassFullscreen.load(std::memory_order_acquire)) {
+            const bool isFullscreenSuspend = tools3000::core::WinUtils::shouldSuspendGesturesForWindow(root);
+            const bool isRemoteVm = !hasExplicitUserProfile(root) && isRemoteOrVmClientWindow(root);
+            if (isFullscreenSuspend || isRemoteVm) {
+                bypass = true;
+                fullscreenBypass = tools3000::core::WinUtils::isWindowFullscreen(root);
+                bypassFromRemoteVm = isRemoteVm && !isFullscreenSuspend;
+            }
+        }
+        if (!bypass && matchesConfiguredExceptionRule(root)) {
+            bypass = true;
+        }
+        if (!bypass) {
+            const auto resolvedProfile = resolveProfile(root);
+            if (!resolvedProfile.has_value()) {
+                bypass = true;
+            } else {
+                const auto defaultProfile = getProfile("default");
+                auto isDisabledKey = [&](const char* key) -> bool {
+                    const TriggerModeState st = resolvedProfile->getTriggerState(key);
+                    if (st == TriggerModeState::Disabled) return true;
+                    if (st == TriggerModeState::Enabled) return false;
+                    return defaultProfile && resolvedProfile->name() != "default" &&
+                           defaultProfile->getTriggerState(key) == TriggerModeState::Disabled;
+                };
+                if (isDisabledKey("right"))    bypassButtonMask |= GestureTriggerMask::Right;
+                if (isDisabledKey("middle"))   bypassButtonMask |= GestureTriggerMask::Middle;
+                if (isDisabledKey("xbutton1")) bypassButtonMask |= GestureTriggerMask::X1;
+                if (isDisabledKey("xbutton2")) bypassButtonMask |= GestureTriggerMask::X2;
+                if (isDisabledKey("left"))     bypassButtonMask |= GestureTriggerMask::Left;
+                if (isDisabledKey("edge_top_middle_click"))    bypassButtonMask |= GestureTriggerMask::EdgeTopMiddleClick;
+                if (isDisabledKey("edge_bottom_middle_click")) bypassButtonMask |= GestureTriggerMask::EdgeBottomMiddleClick;
+                if (isDisabledKey("edge_left_middle_click"))   bypassButtonMask |= GestureTriggerMask::EdgeLeftMiddleClick;
+                if (isDisabledKey("edge_right_middle_click"))  bypassButtonMask |= GestureTriggerMask::EdgeRightMiddleClick;
+            }
+        }
+    }
+
+    RECT fgRect{0, 0, 0, 0};
+    bool hasRect = false;
+    if (bypassFromRemoteVm && !fullscreenBypass) {
+        // 非全屏远控/虚拟机客户端仅放行客户区视口（保留顶部宿主机标题栏与边框可正常执行宿主机滚轮切桌面）
+        RECT clientRc{};
+        if (GetClientRect(root, &clientRc) && clientRc.right > clientRc.left && clientRc.bottom > clientRc.top) {
+            POINT tl{clientRc.left, clientRc.top};
+            POINT br{clientRc.right, clientRc.bottom};
+            if (ClientToScreen(root, &tl) && ClientToScreen(root, &br)) {
+                fgRect = {tl.x, tl.y, br.x, br.y};
+                hasRect = (fgRect.right > fgRect.left) && (fgRect.bottom > fgRect.top);
+            }
+        }
+    }
+    if (!hasRect) {
+        hasRect = (GetWindowRect(root, &fgRect) != FALSE) &&
+                  (fgRect.right > fgRect.left) &&
+                  (fgRect.bottom > fgRect.top);
+    }
+    const bool restrictToRect =
+        (bypass || bypassButtonMask != 0) && !fullscreenBypass && hasRect &&
+        (m_targetMode.load(std::memory_order_acquire) == GestureTargetMode::UnderPointer);
+
+    // 远控/虚拟机窗口（含全屏连接态）允许已启用的屏幕极边独立滚轮（如顶边滚轮切虚拟桌面）安全逃生切回宿主机
+    const bool allowEdgeWheel = bypass && isRemoteOrVmClientWindow(root) && !hasExplicitUserProfile(root);
+    MouseHook::instance().setBypassStateMask(bypass, bypassButtonMask, restrictToRect, fgRect, allowEdgeWheel);
+    {
+        std::lock_guard lock(m_bypassEvalMutex);
+        m_lastBypassEvalHwnd = root;
+        m_lastBypassEvalRect = fgRect;
+    }
+}
+
+void GestureEngine::installForegroundWatch() {
+    auto install = [this]() {
+        if (m_foregroundHook) return;
+        m_foregroundHook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+            nullptr, &GestureEngine::foregroundWinEventProc,
+            0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        if (!m_foregroundHook) {
+            LOG_WARN("无法监视前台窗口，高完整性窗口将不会提示手势不可用");
+            return;
+        }
+        if (HWND fg = GetForegroundWindow()) {
+            refreshForegroundBypass(fg);
+            inspectForegroundIntegrity(fg);
+        }
+    };
+    auto& dispatcher = tools3000::core::MainThreadDispatcher::instance();
+    if (dispatcher.isOwnerThread()) {
+        install();
+        return;
+    }
+    if (!dispatcher.post(std::move(install))) {
+        LOG_WARN("无法在主线程安装前台窗口监视");
+    }
+}
+
+void GestureEngine::uninstallForegroundWatch() {
+    auto uninstall = [this]() {
+        if (!m_foregroundHook) return;
+        UnhookWinEvent(m_foregroundHook);
+        m_foregroundHook = nullptr;
+    };
+    auto& dispatcher = tools3000::core::MainThreadDispatcher::instance();
+    if (dispatcher.isOwnerThread()) {
+        uninstall();
+        return;
+    }
+    dispatcher.post(std::move(uninstall));
+}
+
+void GestureEngine::inspectForegroundIntegrity(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    // 当前进程已处于管理员提权态时，WH_MOUSE_LL 天然可观测高完整性窗口，直接零 OpenProcess 退出，
+    // 彻底避免每次前台切窗（尤其是启动瞬间前台为 explorer.exe 时）对目标进程执行无意义句柄/令牌查询
+    if (tools3000::core::WinUtils::isCurrentProcessElevated()) return;
+
+    wchar_t cls[256] = {};
+    GetClassNameW(hwnd, cls, 256);
+    if (isTools3000UiClassName(cls) || isGesturePassThroughClassName(cls)) return;
+
+    const auto access = tools3000::core::WinUtils::queryWindowProcessAccess(hwnd);
+    const auto rel = classifyProcessIntegrityQuery(
+        access.queryLimitedOk,
+        access.queryInformationOk,
+        access.tokenQueryOk,
+        access.tokenElevated,
+        tools3000::core::WinUtils::isCurrentProcessElevated());
+    if (!shouldWarnGestureIntegrityBlocked(rel, false)) return;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid) return;
+    {
+        std::lock_guard lock(m_integrityWarnMutex);
+        if (!m_warnedIntegrityPids.insert(pid).second) return;
+    }
+
+    LOG_WARN("前台窗口完整性更高，低完整性 WH_MOUSE_LL 收不到事件: hwnd=0x{:X} class={} pid={}",
+             reinterpret_cast<uintptr_t>(hwnd),
+             tools3000::core::WinUtils::wstringToUtf8(cls),
+             pid);
+
+    const wchar_t* message = tools3000::core::UiI18n::trWCstr(
+        L"当前窗口权限更高，鼠标手势无法作用。请在设置里以管理员身份重启 Tools3000。",
+        L"This window runs at a higher privilege level, so mouse gestures cannot observe it. Restart Tools3000 as administrator from Settings.");
+    tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{message});
+}
+
+bool GestureEngine::setEnabled(bool enabled, bool manageRuntime) {
+    m_enabled.store(enabled, std::memory_order_release);
+    m_paused.store(false, std::memory_order_release);
+    if (!enabled) {
+        MouseHook::instance().setPaused(true);
+        MouseHook::instance().setBypassHook(false);
+        {
+            std::lock_guard lock(m_mutex);
+            if (m_state.load(std::memory_order_relaxed) == GestureState::Tracking) {
+                cancelTracking();
+            }
+        }
+        if (manageRuntime && m_running.load(std::memory_order_acquire)) {
+            stop();
+        } else {
+            GestureTrailOverlay::instance().hide();
+            GestureTrailOverlay::instance().releaseD2DResources();
+        }
+        tools3000::core::EventBus::instance().publish(tools3000::core::GesturePauseChangedEvent{true});
+        LOG_INFO("GestureEngine master enabled state updated: enabled=false");
+        return true;
+    }
+
+    if (manageRuntime && !m_running.load(std::memory_order_acquire)) {
+        if (!start()) {
+            m_enabled.store(false, std::memory_order_release);
+            MouseHook::instance().setPaused(true);
+            tools3000::core::EventBus::instance().publish(tools3000::core::GesturePauseChangedEvent{true});
+            return false;
+        }
+    }
+    MouseHook::instance().setPaused(m_recordingMode.load(std::memory_order_acquire));
+    refreshForegroundBypass();
+    tools3000::core::EventBus::instance().publish(tools3000::core::GesturePauseChangedEvent{false});
+    LOG_INFO("GestureEngine master enabled state updated: enabled=true");
+    return true;
+}
+
+bool GestureEngine::setPaused(bool paused) {
+    const bool previous = m_paused.exchange(paused);
+    const bool changed = previous != paused;
+    const bool effectivePaused = paused || !m_enabled.load(std::memory_order_acquire);
+    MouseHook::instance().setPaused(effectivePaused || m_recordingMode.load(std::memory_order_acquire));
+    if (!changed) {
+        tools3000::core::EventBus::instance().publish(tools3000::core::GesturePauseChangedEvent{effectivePaused});
+        return true;
+    }
+
+    PauseChangedCallback callback;
+    {
+        std::lock_guard lock(m_callbackMutex);
+        callback = m_pauseChangedCallback;
+    }
+    if (callback) {
+        const bool prevEffective = previous || !m_enabled.load(std::memory_order_acquire);
+        try {
+            if (!callback(paused)) {
+                m_paused = previous;
+                MouseHook::instance().setPaused(prevEffective || m_recordingMode.load(std::memory_order_acquire));
+                LOG_ERROR("手势暂停状态持久化失败，已回滚: paused={}", previous);
+                return false;
+            }
+        } catch (const std::exception& e) {
+            m_paused = previous;
+            MouseHook::instance().setPaused(prevEffective || m_recordingMode.load(std::memory_order_acquire));
+            LOG_ERROR("手势暂停状态回调异常，已回滚: {}", e.what());
+            return false;
+        } catch (...) {
+            m_paused = previous;
+            MouseHook::instance().setPaused(prevEffective || m_recordingMode.load(std::memory_order_acquire));
+            LOG_ERROR("手势暂停状态回调发生未知异常，已回滚");
+            return false;
+        }
+    }
+    if (effectivePaused) {
+        MouseHook::instance().setBypassHook(false);
+        {
+            std::lock_guard lock(m_mutex);
+            if (m_state.load(std::memory_order_relaxed) == GestureState::Tracking) {
+                cancelTracking();
+            }
+        }
+        // 深度释放手势全屏位图与 D2D 渲染资源
+        GestureTrailOverlay::instance().hide();
+        GestureTrailOverlay::instance().releaseD2DResources();
+    } else {
+        refreshForegroundBypass();
+    }
+    tools3000::core::EventBus::instance().publish(tools3000::core::GesturePauseChangedEvent{effectivePaused});
+    LOG_INFO("手势引擎暂停状态: paused={}", paused);
+    return true;
+}
+
+void GestureEngine::setRecordingMode(bool recording) {
+    m_recordingMode.store(recording, std::memory_order_release);
+    MouseHook::instance().setPaused(
+        recording || !m_enabled.load(std::memory_order_acquire) || m_paused.load(std::memory_order_acquire));
+    if (recording) {
+        MouseHook::instance().setBypassHook(false);
+        std::lock_guard lock(m_mutex);
+        if (m_state.load(std::memory_order_relaxed) == GestureState::Tracking) {
+            cancelTracking();
+        }
+        GestureTrailOverlay::instance().hide();
+        GestureTrailOverlay::instance().releaseD2DResources();
+    } else {
+        refreshForegroundBypass();
+    }
+    LOG_INFO("手势引擎录制模式更新: recording={}", recording);
+}
+
+void GestureEngine::setPauseChangedCallback(PauseChangedCallback callback) {
+    std::lock_guard lock(m_callbackMutex);
+    m_pauseChangedCallback = std::move(callback);
+}
+
+void GestureEngine::setTriggerButton(const std::string& button) {
+    TriggerMode configured = TriggerMode::RightOnly;
+    if (button == "middle") {
+        m_triggerDown = MouseEventType::MiddleDown;
+        m_triggerUp = MouseEventType::MiddleUp;
+        configured = TriggerMode::MiddleOnly;
+    } else if (button == "x1") {
+        m_triggerDown = MouseEventType::X1Down;
+        m_triggerUp = MouseEventType::X1Up;
+        configured = TriggerMode::X1Only;
+    } else if (button == "x2") {
+        m_triggerDown = MouseEventType::X2Down;
+        m_triggerUp = MouseEventType::X2Up;
+        configured = TriggerMode::X2Only;
+    } else if (button == "both" || button == "all") {
+        m_triggerDown = MouseEventType::RightDown;
+        m_triggerUp = MouseEventType::RightUp;
+        configured = TriggerMode::All;
+    } else {
+        m_triggerDown = MouseEventType::RightDown;
+        m_triggerUp = MouseEventType::RightUp;
+        configured = TriggerMode::RightOnly;
+    }
+    m_configuredTriggerMode.store(configured, std::memory_order_release);
+    MouseHook::instance().setTriggerMode(configured);
+    syncTriggerMask();
+    LOG_INFO("手势触发按钮已设置: {}", triggerButton());
+}
+
+std::string GestureEngine::triggerButton() const {
+    const auto mode = m_configuredTriggerMode.load(std::memory_order_acquire);
+    if (mode == TriggerMode::All || mode == TriggerMode::Both) return "all";
+    if (mode == TriggerMode::MiddleOnly) return "middle";
+    if (mode == TriggerMode::X1Only) return "x1";
+    if (mode == TriggerMode::X2Only) return "x2";
+    return "right";
+}
+
+void GestureEngine::setTrailVisible(bool visible) {
+    m_trailVisible = visible;
+    auto& trail = GestureTrailOverlay::instance();
+    trail.setDrawTrailLine(visible);
+    if (!visible && !m_showActionHint.load()) {
+        trail.hide();
+        trail.releaseD2DResources();
+    }
+    LOG_INFO("手势轨迹显示状态: visible={}", visible);
+}
+
+void GestureEngine::setTrailFadeEnabled(bool enabled) {
+    m_trailFadeEnabled = enabled;
+    GestureTrailOverlay::instance().setFadeEnabled(enabled);
+    LOG_INFO("Gesture trail fade-out animation updated: enabled={}", enabled);
+}
+
+void GestureEngine::setShowActionHint(bool show) {
+    m_showActionHint = show;
+    auto& trail = GestureTrailOverlay::instance();
+    trail.setShowActionHint(show);
+    if (!show && !m_trailVisible.load()) {
+        trail.hide();
+        trail.releaseD2DResources();
+    }
+    LOG_INFO("Gesture action hint text updated: show={}", show);
+}
+
+void GestureEngine::setAutoBypassFullscreen(bool enable) {
+    m_autoBypassFullscreen = enable;
+    if (!enable && tools3000::core::MouseHook::instance().isFullscreenSuspended()) {
+        tools3000::core::MouseHook::instance().setFullscreenSuspended(false);
+    }
+    refreshForegroundBypass();
+    LOG_INFO("手势全屏自动免打扰状态: enable={}", enable);
+}
+
+void GestureEngine::setLoopVirtualDesktop(bool enable) {
+    m_loopVirtualDesktop.store(enable, std::memory_order_release);
+    tools3000::core::VirtualDesktopController::instance().setLoopEnabled(enable);
+    LOG_INFO("Gesture virtual desktop wrap-around loop updated: enable={}", enable);
+}
+
+void GestureEngine::setAutoBypassProRightClickApps(bool enable) {
+    m_autoBypassProRightClickApps.store(enable, std::memory_order_release);
+    refreshForegroundBypass();
+    LOG_INFO("Gesture professional right-click app auto-bypass updated: enable={}", enable);
+}
+
+void GestureEngine::setTargetMode(const std::string& mode) {
+    m_targetMode.store(parseGestureTargetMode(mode), std::memory_order_release);
+    refreshForegroundBypass();
+    LOG_INFO("手势目标窗口模式: {}", targetMode());
+}
+
+std::string GestureEngine::targetMode() const {
+    return gestureTargetModeKey(m_targetMode.load(std::memory_order_acquire));
+}
+
+void GestureEngine::setInitialTimeoutMs(int ms) {
+    const int clamped = (ms <= 0) ? 0 : std::clamp(ms, 100, 3000);
+    m_initialTimeoutMs.store(clamped);
+    LOG_INFO("手势起始超时已设置: initialTimeoutMs={}ms", clamped);
+}
+
+void GestureEngine::setPauseCancelEnabled(bool enabled) {
+    m_pauseCancelEnabled.store(enabled, std::memory_order_release);
+    LOG_INFO("Gesture pause-to-cancel updated: enabled={}", enabled);
+}
+
+void GestureEngine::setPauseCancelMs(int ms) {
+    const int clamped = clampPauseCancelMs(ms);
+    m_pauseCancelMs.store(clamped, std::memory_order_release);
+    LOG_INFO("Gesture pause-to-cancel timeout updated: pauseCancelMs={}ms", clamped);
+}
+
+void GestureEngine::setMinSegmentDistance(int px) {
+    const int clamped = std::clamp(px, 5, 100);
+    m_minSegmentDistance.store(clamped, std::memory_order_release);
+    {
+        std::lock_guard lock(m_mutex);
+        auto cfg = m_recognizer.config();
+        cfg.minSegmentDistance = clamped;
+        m_recognizer.setConfig(cfg);
+    }
+    LOG_INFO("手势最小识别距离已设置: minSegmentDistance={}px", clamped);
+}
+
+void GestureEngine::setShapeMatchThreshold(int percent) {
+    const int clamped = std::clamp(percent, 50, 100);
+    m_shapeMatchThreshold.store(clamped, std::memory_order_release);
+    LOG_INFO("Gesture shape match threshold updated: shapeMatchThreshold={}%", clamped);
+}
+
+void GestureEngine::setProfile(const std::string& name, const GestureProfile& profile) {
+    {
+        std::unique_lock lock(m_profileMutex);
+        m_profiles.insert_or_assign(name, profile);
+    }
+    syncTriggerMask();
+    refreshForegroundBypass();
+    LOG_INFO("设置手势配置集: name={}, 手势数={}", name, profile.getMappings().size());
+}
+
+std::optional<GestureProfile> GestureEngine::getProfile(const std::string& name) const {
+    std::shared_lock lock(m_profileMutex);
+    auto it = m_profiles.find(name);
+    return it != m_profiles.end() ? std::optional<GestureProfile>(it->second) : std::nullopt;
+}
+
+std::vector<GestureProfile> GestureEngine::getProfiles() const {
+    std::vector<GestureProfile> profiles;
+    {
+        std::shared_lock lock(m_profileMutex);
+        profiles.reserve(m_profiles.size());
+        for (const auto& [name, profile] : m_profiles) profiles.push_back(profile);
+    }
+    std::sort(profiles.begin(), profiles.end(), [](const auto& left, const auto& right) {
+        return left.name() < right.name();
+    });
+    return profiles;
+}
+
+bool GestureEngine::removeProfile(const std::string& name) {
+    bool removed = false;
+    {
+        std::unique_lock lock(m_profileMutex);
+        removed = m_profiles.erase(name) > 0;
+    }
+    if (removed) {
+        syncTriggerMask();
+    }
+    return removed;
+}
+
+void GestureEngine::setRecognizerConfig(const RecognizerConfig& config) {
+    const RecognizerConfig sanitized = sanitizeRecognizerConfig(config);
+    {
+        std::lock_guard lock(m_mutex);
+        m_recognizer.setConfig(sanitized);
+    }
+    m_minSegmentDistance.store(std::clamp(sanitized.minSegmentDistance, 5, 100), std::memory_order_release);
+}
+
+RecognizerConfig GestureEngine::recognizerConfig() const {
+    std::lock_guard lock(m_mutex);
+    return m_recognizer.config();
+}
+
+void GestureEngine::setTrailCallback(TrailRenderCallback callback) {
+    std::lock_guard lock(m_callbackMutex);
+    m_trailCallback = std::move(callback);
+}
+
+// ── 鼠标事件处理管道 ─────────────────────────────────────────────────────────
+
+bool GestureEngine::onMouseEvent(const MouseEvent& event) {
+    try {
+        std::lock_guard lock(m_mutex);
+
+        if (!m_enabled.load(std::memory_order_acquire) ||
+            m_paused.load(std::memory_order_acquire) ||
+            m_recordingMode.load(std::memory_order_acquire)) {
+            if (event.type == MouseEventType::RightDown || event.type == MouseEventType::MiddleDown) {
+                LOG_INFO("手势引擎处于暂停或录制模式，放行所有按键");
+            }
+            return false;
+        }
+
+        switch (m_state.load()) {
+            case GestureState::Idle:
+                if (isGestureTriggerDown(event.type, MouseHook::instance().triggerMode(),
+                                         MouseHook::instance().activeTriggerMask(), event.edgeZone)) {
+                    // 每次触发键按下 = 一次新的用户操作, 开启全新 TraceId 贯穿整条链路
+                    m_gestureTraceId = tools3000::core::TraceId::begin();
+
+                    HWND hwnd = event.foregroundWindow;
+                    LOG_TRACE("触发键按下: trigger={}, pos=({},{}), hwnd=0x{:X}",
+                              triggerButton(), event.position.x, event.position.y,
+                              reinterpret_cast<uintptr_t>(hwnd));
+
+                    // 零延迟响应：不再在按下热路径进行同步全屏判定、黑名单查询和进程枚举，直接开始追踪
+                    beginTracking(event);
+                    return true;  // 拦截触发键按下, 进入手势追踪
+                } else if ((event.type == MouseEventType::WheelUp || event.type == MouseEventType::WheelDown) &&
+                           event.edgeZone != ScreenEdgeZone::None) {
+                    // 屏幕边缘独立滚轮手势 (如屏幕顶栏滚轮调节音量)
+                    m_gestureTraceId = tools3000::core::TraceId::begin();
+                    m_gestureModifiers = event.modifiers;
+                    m_gestureEdgeZone = event.edgeZone;
+                    m_activeTriggerDown = MouseEventType::Move;
+                    m_gestureStartWindow = event.foregroundWindow;
+                    m_previousForeground = event.foregroundWindow;
+                    m_gestureStartPt = event.position;
+                    return handleWheelGesture(event);
+                }
+                break;
+
+            case GestureState::Tracking: {
+                const auto trackingDuration = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - m_trackingStartTime).count();
+                if (trackingDuration > 15) {
+                    LOG_WARN("手势追踪超过 15 秒超时未完成，自动重置状态机: elapsed={}s", trackingDuration);
+                    cancelTracking();
+                    return false;
+                }
+                if (event.type == MouseEventType::Move) {
+                    updateTracking(event);
+                    // 不拦截移动: 否则会吞掉光标移动, 导致右键拖动手势时鼠标"卡死不动"。
+                    // 触发键的按下已被吞掉, 底层应用只会收到无按键的 hover 移动, 无副作用。
+                    return false;
+                } else if (event.type == m_activeTriggerUp) {
+                    endTracking(event);
+                    return true; // 拦截触发按键的抬起事件
+                } else if (cancelsGestureTracking(event.type, m_activeTriggerDown)) {
+                    cancelTracking();
+                    return false;
+                } else if (event.type == MouseEventType::WheelUp || event.type == MouseEventType::WheelDown) {
+                    return handleWheelGesture(event);
+                }
+                return false;
+            }
+
+            case GestureState::Executing:
+                // 动作执行中，忽略事件但不一定拦截，如果拦截可能会影响脚本的输入注入
+                break;
+        }
+        return false;
+    } catch (const std::exception& e) {
+        LOG_ERROR("GestureEngine 发生未捕获异常: {}", e.what());
+        return false;
+    } catch (...) {
+        LOG_ERROR("GestureEngine 发生未知异常");
+        return false;
+    }
+}
+
+GestureEngine::AsyncContextResult GestureEngine::resolveContextInternal(HWND initialFg, POINT startPt) {
+    AsyncContextResult res;
+    auto rootIfLive = [](HWND hwnd) -> HWND {
+        if (!hwnd || !IsWindow(hwnd)) return nullptr;
+        HWND root = GetAncestor(hwnd, GA_ROOT);
+        return root ? root : hwnd;
+    };
+    auto skipPassThrough = [](HWND hwnd) -> HWND {
+        if (!hwnd) return nullptr;
+        wchar_t cls[256] = {};
+        GetClassNameW(hwnd, cls, 256);
+        return isGesturePassThroughClassName(cls) ? nullptr : hwnd;
+    };
+
+    if (isGestureExemptOverlayActiveAtPoint(startPt)) {
+        res.disabled = true;
+        return res;
+    }
+
+    HWND fg = skipPassThrough(rootIfLive(initialFg ? initialFg : GetForegroundWindow()));
+    HWND under = skipPassThrough(rootIfLive(WindowFromPoint(startPt)));
+    if (under && !IsWindowVisible(under)) under = nullptr;
+    HWND target = under ? under : fg;
+    res.targetWindow = target;
+
+    if (target && isGestureExemptInteractiveClassName(tools3000::core::WinUtils::getWindowClassName(target))) {
+        res.disabled = true;
+        return res;
+    }
+
+    // 1. 全屏独占与远控/虚拟机会话放行检查（尊重用户显式配置的专属应用规则，且非全屏 VM 宿主机标题栏不误拦）
+    if (m_autoBypassFullscreen.load() && target) {
+        const bool isFullscreenSuspend = tools3000::core::WinUtils::shouldSuspendGesturesForWindow(target);
+        bool isRemoteVmBlocked = false;
+        if (!isFullscreenSuspend && !hasExplicitUserProfile(target) && isRemoteOrVmClientWindow(target)) {
+            if (tools3000::core::WinUtils::isWindowFullscreen(target)) {
+                isRemoteVmBlocked = true;
+            } else {
+                RECT clientRc{};
+                if (GetClientRect(target, &clientRc) && clientRc.right > clientRc.left && clientRc.bottom > clientRc.top) {
+                    POINT tl{clientRc.left, clientRc.top};
+                    POINT br{clientRc.right, clientRc.bottom};
+                    if (ClientToScreen(target, &tl) && ClientToScreen(target, &br)) {
+                        isRemoteVmBlocked =
+                            (startPt.x >= tl.x && startPt.x < br.x && startPt.y >= tl.y && startPt.y < br.y);
+                    } else {
+                        isRemoteVmBlocked = true;
+                    }
+                } else {
+                    isRemoteVmBlocked = true;
+                }
+            }
+        }
+        if (isFullscreenSuspend || isRemoteVmBlocked) {
+            res.disabled = true;
+            return res;
+        }
+    }
+
+    // 2. 黑名单例外规则检查
+    if (matchesConfiguredExceptionRule(target)) {
+        res.disabled = true;
+        return res;
+    }
+
+    // 3. 解析作用域 Profile
+    res.profile = resolveProfile(target);
+    return res;
+}
+
+void GestureEngine::contextWorkerLoop(std::stop_token stopToken) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    while (!stopToken.stop_requested()) {
+        ContextJob job;
+        {
+            std::unique_lock lock(m_contextMutex);
+            m_contextCv.wait(lock, [&]() {
+                return m_pendingContextJob.epoch > 0 || stopToken.stop_requested();
+            });
+            if (stopToken.stop_requested()) break;
+            job = m_pendingContextJob;
+            m_pendingContextJob.epoch = 0;
+        }
+
+        if (job.epoch != m_contextEpoch.load(std::memory_order_relaxed)) {
+            continue;
+        }
+
+        AsyncContextResult res = resolveContextInternal(job.initialFg, job.startPt);
+
+        {
+            std::lock_guard lock(m_contextResultMutex);
+            if (job.epoch == m_contextEpoch.load(std::memory_order_relaxed)) {
+                m_latestContextResult = res;
+                m_contextResolved.store(true, std::memory_order_release);
+                m_contextResultCv.notify_all();
+            }
+        }
+    }
+}
+
+bool GestureEngine::checkMissedPhysicalReleaseLocked(
+    std::chrono::steady_clock::time_point now,
+    bool isFromMoveEvent) {
+    if (!MouseHook::instance().isInstalled() ||
+        m_state.load(std::memory_order_relaxed) != GestureState::Tracking) {
+        return false;
+    }
+    const int vk = physicalVkForTriggerDown(m_activeTriggerDown);
+    if (vk == 0) {
+        return false;
+    }
+    const bool asyncDown = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    if (asyncDown) {
+        m_observedPhysicalTriggerDown = true;
+        return false;
+    }
+
+    // 未吞没初始按下（如左键手势）或内核已将物理按下同步至异步按键表：asyncDown==0 直接证明物理已松手
+    if (!m_activeDownWasSuppressed || m_observedPhysicalTriggerDown) {
+        return true;
+    }
+
+    // WH_MOUSE_LL 吞没按下时，Windows 内核不更新 gafAsyncKeyState；
+    // 检测光标或前台窗口是否进入过 UIPI 高权限窗口盲区（钩子在盲区内收不到 WM_RBUTTONUP）
+    bool overHigherIntegrity = false;
+    POINT curPt{};
+    if (GetCursorPos(&curPt)) {
+        if (HWND hover = WindowFromPoint(curPt)) {
+            HWND hoverRoot = GetAncestor(hover, GA_ROOT);
+            if (!hoverRoot) hoverRoot = hover;
+            if (tools3000::core::WinUtils::isWindowHigherIntegrity(hoverRoot)) {
+                overHigherIntegrity = true;
+            }
+        }
+    }
+    if (!overHigherIntegrity) {
+        if (HWND fg = GetForegroundWindow()) {
+            HWND fgRoot = GetAncestor(fg, GA_ROOT);
+            if (!fgRoot) fgRoot = fg;
+            if (tools3000::core::WinUtils::isWindowHigherIntegrity(fgRoot)) {
+                overHigherIntegrity = true;
+            }
+        }
+    }
+    if (overHigherIntegrity) {
+        m_enteredHigherIntegrityDuringTracking = true;
+    }
+    if (m_enteredHigherIntegrityDuringTracking) {
+        const auto silentMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - m_lastHookEventTime).count();
+        if ((!isFromMoveEvent && silentMs >= 80) ||
+            (isFromMoveEvent && !overHigherIntegrity && silentMs >= 60)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void GestureEngine::watchdogWorkerLoop(std::stop_token stopToken) {
+    while (!stopToken.stop_requested()) {
+        const bool trackingHint = (m_state.load(std::memory_order_relaxed) == GestureState::Tracking);
+        {
+            std::unique_lock lock(m_watchdogMutex);
+            m_watchdogCv.wait_for(
+                lock,
+                std::chrono::milliseconds(trackingHint ? 40 : 80),
+                [&]() { return stopToken.stop_requested(); });
+        }
+        if (stopToken.stop_requested()) break;
+
+        // 低频同步前台窗口全屏/禁用绕行原子标志（兜底窗口最大化切换全屏或 UIPI 漏发 WinEvent）
+        if (m_enabled.load(std::memory_order_relaxed) &&
+            !m_paused.load(std::memory_order_relaxed) &&
+            !m_recordingMode.load(std::memory_order_relaxed) &&
+            m_state.load(std::memory_order_relaxed) == GestureState::Idle) {
+            HWND curFg = GetForegroundWindow();
+            HWND curRoot = curFg ? GetAncestor(curFg, GA_ROOT) : nullptr;
+            if (curFg && !curRoot) curRoot = curFg;
+            RECT curRect{0, 0, 0, 0};
+            if (curRoot) {
+                GetWindowRect(curRoot, &curRect);
+            }
+            bool needRefreshBypass = false;
+            {
+                std::lock_guard lock(m_bypassEvalMutex);
+                if (curRoot != m_lastBypassEvalHwnd ||
+                    curRect.left != m_lastBypassEvalRect.left ||
+                    curRect.top != m_lastBypassEvalRect.top ||
+                    curRect.right != m_lastBypassEvalRect.right ||
+                    curRect.bottom != m_lastBypassEvalRect.bottom) {
+                    needRefreshBypass = true;
+                }
+            }
+            if (needRefreshBypass) {
+                refreshForegroundBypass(curRoot);
+            }
+        }
+
+        if (m_state.load(std::memory_order_relaxed) == GestureState::Tracking) {
+            std::lock_guard lock(m_mutex);
+            if (m_state.load(std::memory_order_relaxed) == GestureState::Tracking) {
+                const auto now = std::chrono::steady_clock::now();
+                if (checkMissedPhysicalReleaseLocked(now, false)) {
+                    LOG_DEBUG("Gesture watchdog detected missed physical button release across UIPI boundary; canceling frozen gesture");
+                    cancelTracking();
+                    continue;
+                }
+
+                const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - m_trackingStartTime).count();
+
+                if (!m_instantExecutedDuringTracking && !m_wheelExecutedDuringTracking &&
+                    shouldTriggerInitialTimeout(
+                        m_hasMovedBeyondThreshold,
+                        !m_lastRecognizedDirections.empty(),
+                        elapsedMs,
+                        m_initialTimeoutMs.load(std::memory_order_relaxed))) {
+                    const MouseEventType trigger = m_activeTriggerDown;
+                    const bool downSuppressed = m_activeDownWasSuppressed;
+                    const bool hwPressed = MouseHook::instance().isHardwareButtonPressed(trigger);
+                    LOG_DEBUG("Gesture initial stationary timeout reached ({}ms), restoring native button down", elapsedMs);
+                    cancelTracking();
+                    reinjectTriggerDownOnly(trigger, downSuppressed, hwPressed);
+                    continue;
+                }
+
+                // 划动中途停顿超时自动取消 (Pause-to-Cancel，零鼠标钩子热路径开销)
+                const auto pausedElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - m_pauseAnchorTime).count();
+                if (shouldTriggerPauseCancel(
+                        m_pauseCancelEnabled.load(std::memory_order_relaxed),
+                        m_hasMovedBeyondThreshold,
+                        m_instantExecutedDuringTracking,
+                        m_wheelExecutedDuringTracking,
+                        m_pauseCanceledDuringTracking,
+                        pausedElapsedMs,
+                        m_pauseCancelMs.load(std::memory_order_relaxed))) {
+                    m_pauseCanceledDuringTracking = true;
+                    m_gestureConsumed = true;
+                    LOG_INFO("Gesture pause-to-cancel triggered after {}ms hold", pausedElapsedMs);
+                    if (m_trailOverlayActivated && hasOverlayVisuals()) {
+                        auto& trail = GestureTrailOverlay::instance();
+                        trail.setRecognized(false);
+                        trail.setLiveAction("");
+                        trail.endTrail("");
+                        m_trailOverlayActivated = false;
+                    }
+                    continue;
+                }
+
+                // 连续乱画满 10 秒拟人「无语」彩蛋：即使停在原地未再抖动鼠标，看门狗也准时弹出红底白三点
+                if (!m_speechlessShownDuringTracking &&
+                    shouldTriggerGestureSpeechless(
+                        m_hasMovedBeyondThreshold,
+                        m_instantExecutedDuringTracking,
+                        m_wheelExecutedDuringTracking,
+                        m_pauseCanceledDuringTracking,
+                        elapsedMs)) {
+                    m_speechlessShownDuringTracking = true;
+                    m_gestureConsumed = true;
+                    if (hasOverlayVisuals()) {
+                        if (!m_trailOverlayActivated) {
+                            activateOverlayIfNeededLocked(true);
+                        }
+                        auto& trail = GestureTrailOverlay::instance();
+                        trail.setRecognized(false);
+                        trail.setLiveAction(kGestureSpeechlessMarker);
+                    }
+                    LOG_INFO("Gesture speechless easter egg triggered after {}ms continuous drawing", elapsedMs);
+                }
+
+                const auto idleSinceLastEventMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - m_lastHookEventTime).count();
+                if (shouldWatchdogAbortGesture(elapsedMs, idleSinceLastEventMs)) {
+                    LOG_WARN("手势看门狗触发超时强制熔断，自动重置状态机: elapsed={}ms", elapsedMs);
+                    cancelTracking();
+                }
+            }
+        }
+    }
+}
+
+void GestureEngine::activateOverlayIfNeededLocked(bool includeRecognizerPoints) {
+    if (m_trailOverlayActivated || !hasOverlayVisuals()) {
+        return;
+    }
+    m_trailOverlayActivated = true;
+    auto& trail = GestureTrailOverlay::instance();
+    trail.beginTrail();
+    if (m_trailVisible.load(std::memory_order_relaxed)) {
+        if (includeRecognizerPoints && !m_recognizer.points().empty()) {
+            for (const auto& pt : m_recognizer.points()) {
+                trail.addPoint(static_cast<float>(pt.x), static_cast<float>(pt.y));
+            }
+        } else {
+            for (const auto& pt : m_pendingTrailPoints) {
+                trail.addPoint(static_cast<float>(pt.x), static_cast<float>(pt.y));
+            }
+        }
+    }
+    m_pendingTrailPoints.clear();
+}
+
+double GestureEngine::resolveTrackingDpiScaleLocked(POINT pt) const noexcept {
+    const double testOverride = m_dpiScaleOverrideForTesting.load(std::memory_order_relaxed);
+    if (std::isfinite(testOverride) && testOverride > 0.0) {
+        return std::clamp(testOverride, 1.0, 4.0);
+    }
+    if (m_suppressReinjectForTesting.load(std::memory_order_relaxed)) {
+        return 1.0;
+    }
+    return std::clamp(static_cast<double>(tools3000::core::dpi::scaleAtPoint(pt)), 1.0, 4.0);
+}
+
+bool GestureEngine::shouldAllowBareRightFallback(
+    const std::optional<GestureProfile>& activeProfile,
+    const std::optional<GestureProfile>& fallbackProfile,
+    std::string_view requiredPrefix) const noexcept {
+    const TriggerMode configured = m_configuredTriggerMode.load(std::memory_order_acquire);
+    bool rightEnabled =
+        (configured != TriggerMode::MiddleOnly &&
+         configured != TriggerMode::X1Only &&
+         configured != TriggerMode::X2Only);
+    if (activeProfile) {
+        const TriggerModeState st = activeProfile->getTriggerState("right");
+        if (st == TriggerModeState::Enabled) rightEnabled = true;
+        else if (st == TriggerModeState::Disabled) rightEnabled = false;
+        else if (fallbackProfile) {
+            const TriggerModeState defSt = fallbackProfile->getTriggerState("right");
+            if (defSt == TriggerModeState::Enabled) rightEnabled = true;
+            else if (defSt == TriggerModeState::Disabled) rightEnabled = false;
+        }
+    } else if (fallbackProfile) {
+        const TriggerModeState defSt = fallbackProfile->getTriggerState("right");
+        if (defSt == TriggerModeState::Enabled) rightEnabled = true;
+        else if (defSt == TriggerModeState::Disabled) rightEnabled = false;
+    }
+    return allowsBareRightCodeFallback(requiredPrefix, configured, rightEnabled);
+}
+
+void GestureEngine::syncRecognizerHintsAndShapeCacheLocked(
+    const std::optional<GestureProfile>& activeProfile,
+    const std::optional<GestureProfile>& fallbackProfile,
+    const std::string& requiredPrefix) {
+    const bool allowBareFallback = shouldAllowBareRightFallback(activeProfile, fallbackProfile, requiredPrefix);
+    const ProfileRecognitionHints hints =
+        computeProfileRecognitionHints(activeProfile, fallbackProfile, requiredPrefix, allowBareFallback);
+    m_recognizer.updateProfileHints(hints);
+
+    m_compiledShapePrefix = requiredPrefix;
+    m_compiledPrimaryShapes = compileGestureShapeTemplates(
+        collectShapeMatchCandidates(activeProfile, fallbackProfile, requiredPrefix));
+    m_compiledHasBareFallback = allowBareFallback;
+    if (m_compiledHasBareFallback) {
+        m_compiledBareShapes = compileGestureShapeTemplates(
+            collectShapeMatchCandidates(activeProfile, fallbackProfile, ""));
+    } else {
+        m_compiledBareShapes.clear();
+    }
+    m_compiledShapeReady = true;
+}
+
+void GestureEngine::beginTracking(const MouseEvent& event) {
+    m_activeTriggerDown = event.type;
+    m_activeTriggerUp = triggerUpFor(event.type);
+    m_activeDownWasSuppressed = (event.type != MouseEventType::LeftDown) && event.downWasSuppressed;
+    m_wheelExecutedDuringTracking = false;
+    m_instantExecutedDuringTracking = false;
+    m_pauseCanceledDuringTracking = false;
+    m_speechlessShownDuringTracking = false;
+    m_hasMovedBeyondThreshold = false;
+    m_trailOverlayActivated = false;
+    m_pendingTrailPoints.clear();
+    m_gestureConsumed = false;
+    m_enteredHigherIntegrityDuringTracking = false;
+    const int trigVk = physicalVkForTriggerDown(event.type);
+    m_observedPhysicalTriggerDown =
+        (trigVk != 0 && MouseHook::instance().isInstalled() &&
+         (GetAsyncKeyState(trigVk) & 0x8000) != 0);
+    m_trackingStartTime = std::chrono::steady_clock::now();
+    m_lastHookEventTime = m_trackingStartTime;
+    m_pauseAnchorPt = { event.position.x, event.position.y };
+    m_pauseAnchorTime = m_trackingStartTime;
+    m_trackingStartEventTimestamp = event.timestamp.time_since_epoch().count() > 0
+        ? event.timestamp
+        : m_trackingStartTime;
+
+    // 按触发光标所在显示器 DPI 自动归一化识别阈值与几何容差（4K/2K/混屏同手感）
+    m_trackingDpiScale = resolveTrackingDpiScaleLocked(event.position);
+    m_activeProfile.reset();
+    m_fallbackProfile = getProfile("default");
+    const std::string requiredPrefix = formatFullGestureCode(
+        event.edgeZone, event.modifiers, m_activeTriggerDown, "");
+    {
+        const bool initialBareFallback = shouldAllowBareRightFallback(std::nullopt, m_fallbackProfile, requiredPrefix);
+        auto recCfg = m_recognizer.config();
+        recCfg.minSegmentDistance = m_minSegmentDistance.load(std::memory_order_relaxed);
+        recCfg.dpiScale = m_trackingDpiScale;
+        recCfg.profileHints = computeProfileRecognitionHints(
+            std::nullopt, m_fallbackProfile, requiredPrefix, initialBareFallback);
+        m_recognizer.setConfig(recCfg);
+    }
+    m_recognizer.reset();
+    m_recognizer.addPoint(event.position.x, event.position.y);
+
+    // 预编译默认 Profile 形状模板，待异步活跃 Profile 到达后自动热切换
+    syncRecognizerHintsAndShapeCacheLocked(std::nullopt, m_fallbackProfile, requiredPrefix);
+
+    // 钩子里只做轻量命中：overlay 仍在 TOPMOST 时 WindowFromPoint 常打到覆盖层。
+    // 真正的选窗放到松手后的输入线程（先把 overlay 沉底，再用 EnumWindows 穿透）。
+    // 钩子回调里不走 EnumWindows（可能和目标线程互锁）。按下时只记下坐标与最近的外部窗口；
+    // 松手后的输入线程会把 overlay 沉底再穿透选窗。
+    m_gestureStartPt = { event.position.x, event.position.y };
+    m_gestureEndPt = m_gestureStartPt;
+    m_gestureModifiers = event.modifiers;  // 记录手势开始时的修饰键状态
+    m_gestureEdgeZone = event.edgeZone;    // 记录手势开始时的屏幕边缘区域
+    m_lastRecognizedDirections.clear();
+    m_lastLiveCode.clear();
+    m_liveHeldLabel.clear();
+    m_liveHadMatch = false;
+    m_liveMatchTick = 0;
+    m_hasLiveEvalPt = false;
+    m_lastLiveEvalPt = { 0, 0 };
+    m_lastLiveEvalTime = m_trackingStartTime;
+    m_cachedLiveEval = {};
+    m_cachedScribbleCanceled = false;
+    m_profileResolvedLocally = false;
+    m_contextResolved.store(false, std::memory_order_release);
+
+    HWND initialFg = event.foregroundWindow;
+    m_previousForeground = initialFg;
+    POINT startPt = m_gestureStartPt;
+
+    // 异步解析窗口上下文 (Lazy Context Resolution)：
+    // 跨进程取进程名、完整性检查、全屏几何判定及 Profile 规则匹配全部在 worker 线程执行，
+    // 彻底释放输入线程，确保 0ms 首点极速响应！
+    const uint64_t epoch = m_contextEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+    {
+        std::lock_guard lock(m_contextMutex);
+        m_pendingContextJob = {epoch, initialFg, startPt};
+    }
+    m_contextCv.notify_one();
+
+    m_state = GestureState::Tracking;
+    MouseHook::instance().setIsTracking(true);
+
+    // 延迟激活轨迹覆盖层：按下右键尚未移动超过 minSegmentDistance 前只暂存起点，
+    // 彻底避免普通右键单击在光标处闪出起始光点。
+    if (hasOverlayVisuals() && m_trailVisible.load(std::memory_order_relaxed)) {
+        m_pendingTrailPoints.push_back({event.position.x, event.position.y});
+    }
+
+    LOG_TRACE("手势追踪开始: pos=({},{}), modifiers=0x{:02X}, edgeZone={}, trailVisible={}",
+              event.position.x, event.position.y, m_gestureModifiers, static_cast<int>(m_gestureEdgeZone), m_trailVisible.load());
+}
+
+void GestureEngine::updateTracking(const MouseEvent& event) {
+    const auto now = std::chrono::steady_clock::now();
+    if (checkMissedPhysicalReleaseLocked(now, true)) {
+        LOG_DEBUG("Gesture move callback detected missed physical button release; canceling frozen gesture");
+        cancelTracking();
+        return;
+    }
+    m_lastHookEventTime = now;
+
+    // 若本次追踪已通过 instantExecute 立即执行完毕或已停顿取消，忽略松手前的所有后续移动
+    if (m_instantExecutedDuringTracking || m_pauseCanceledDuringTracking) {
+        return;
+    }
+
+    // 无后台上下文线程时（如单元测试环境），同步解析窗口上下文
+    if (!m_profileResolvedLocally && !m_contextResolved.load(std::memory_order_acquire) &&
+        !m_contextWorker.joinable()) {
+        const AsyncContextResult syncRes = resolveContextInternal(m_previousForeground, m_gestureStartPt);
+        {
+            std::lock_guard lock(m_contextResultMutex);
+            m_latestContextResult = syncRes;
+            m_contextResolved.store(true, std::memory_order_release);
+        }
+    }
+
+    // 检查异步上下文解析是否就绪
+    bool profileJustResolved = false;
+    if (!m_profileResolvedLocally && m_contextResolved.load(std::memory_order_acquire)) {
+        AsyncContextResult res;
+        {
+            std::lock_guard lock(m_contextResultMutex);
+            res = m_latestContextResult;
+        }
+        if (res.disabled || isTriggerDisabledInProfile(res.profile, m_fallbackProfile, m_activeTriggerDown, m_gestureEdgeZone)) {
+            LOG_INFO("手势异步检测命中黑名单或全屏独占，取消手势并补发原按键");
+            const MouseEventType trigger = m_activeTriggerDown;
+            const bool downSuppressed = m_activeDownWasSuppressed;
+            const bool hwPressed = MouseHook::instance().isHardwareButtonPressed(trigger);
+            cancelTracking();
+            reinjectTriggerDownOnly(trigger, downSuppressed, hwPressed);
+            return;
+        }
+        m_gestureStartWindow = res.targetWindow;
+        m_activeProfile = res.profile;
+        m_profileResolvedLocally = true;
+        profileJustResolved = true;
+        const std::string requiredPrefix = formatFullGestureCode(
+            m_gestureEdgeZone, m_gestureModifiers, m_activeTriggerDown, "");
+        syncRecognizerHintsAndShapeCacheLocked(m_activeProfile, m_fallbackProfile, requiredPrefix);
+        m_lastLiveCode.clear(); // 强制触发实时动作识别重算，杜绝单笔画手势预览常驻灰色
+    }
+
+    const auto wallElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_trackingStartTime).count();
+    int64_t eventElapsed = 0;
+    if (event.timestamp.time_since_epoch().count() > 0 &&
+        event.timestamp >= m_trackingStartEventTimestamp) {
+        eventElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            event.timestamp - m_trackingStartEventTimestamp).count();
+    }
+    const int64_t elapsed = (std::max)(wallElapsed, eventElapsed);
+
+    const int64_t startDx = static_cast<int64_t>(event.position.x) - static_cast<int64_t>(m_gestureStartPt.x);
+    const int64_t startDy = static_cast<int64_t>(event.position.y) - static_cast<int64_t>(m_gestureStartPt.y);
+    const int minSegDist = m_minSegmentDistance.load(std::memory_order_relaxed);
+    const double scaledMinSegPx = m_recognizer.scaledMinSegmentDistancePx();
+    const double startDistSq = static_cast<double>(startDx * startDx + startDy * startDy);
+    const int pauseJitterRadiusSq = (std::max)(
+        kPauseCancelJitterRadiusSq,
+        static_cast<int>(std::lround(static_cast<double>(kPauseCancelJitterRadiusSq) *
+                                     m_trackingDpiScale * m_trackingDpiScale)));
+    const bool wasBeyondThreshold = m_hasMovedBeyondThreshold;
+    if (!m_hasMovedBeyondThreshold &&
+        (startDistSq >= scaledMinSegPx * scaledMinSegPx)) {
+        m_hasMovedBeyondThreshold = true;
+        // 首次跨过最小识别距离时重置停顿锚点与计时起点，避免把起笔前停留计入停顿取消时长
+        m_pauseAnchorPt = { event.position.x, event.position.y };
+        m_pauseAnchorTime = now;
+    } else if (wasBeyondThreshold &&
+               hasMovedBeyondPauseAnchor(event.position.x, event.position.y,
+                                         m_pauseAnchorPt.x, m_pauseAnchorPt.y,
+                                         pauseJitterRadiusSq)) {
+        // 仅当光标移动超过 6dp 抗抖半径时刷新停顿锚点
+        m_pauseAnchorPt = { event.position.x, event.position.y };
+        m_pauseAnchorTime = now;
+    }
+
+    // B5.1: 起始静止超时检查（尚未跨过起始识别阈值进入正式划线追踪前，超过 initialTimeoutMs 自动退回原生右键）
+    if (shouldTriggerInitialTimeout(
+            m_hasMovedBeyondThreshold,
+            !m_lastRecognizedDirections.empty(),
+            elapsed,
+            m_initialTimeoutMs.load(std::memory_order_relaxed))) {
+        const MouseEventType trigger = m_activeTriggerDown;
+        const bool downSuppressed = m_activeDownWasSuppressed;
+        const bool hwPressed = MouseHook::instance().isHardwareButtonPressed(trigger);
+        LOG_DEBUG("Gesture initial stationary timeout reached on move ({}ms), restoring native button down", elapsed);
+        cancelTracking();
+        reinjectTriggerDownOnly(trigger, downSuppressed, hwPressed);
+        return;
+    }
+
+    // 仅启用屏幕边缘中键单击（未启用该边缘滑动）时：不激活轨迹线也不走滑动识别；
+    // 若用户移动超过阈值，仅记录阈值已跨过并在松手时安全取消，绝不误触发单击。
+    if (isEdgeMiddleClickOnlySession(m_activeProfile, m_fallbackProfile, m_activeTriggerDown, m_gestureEdgeZone)) {
+        if (m_hasMovedBeyondThreshold) {
+            m_gestureConsumed = true;
+        }
+        return;
+    }
+
+    m_recognizer.addPoint(event.position.x, event.position.y);
+
+    TrailRenderCallback callback;
+    {
+        std::lock_guard lock(m_callbackMutex);
+        callback = m_trailCallback;
+    }
+
+    const bool showTrailLine = m_trailVisible.load();
+    const bool showOverlay = hasOverlayVisuals();
+    const int64_t evalDx = static_cast<int64_t>(event.position.x) - static_cast<int64_t>(m_lastLiveEvalPt.x);
+    const int64_t evalDy = static_cast<int64_t>(event.position.y) - static_cast<int64_t>(m_lastLiveEvalPt.y);
+    const int64_t evalRadiusPx = (std::max<int64_t>)(6, static_cast<int64_t>(std::llround(6.0 * m_trackingDpiScale)));
+    const int64_t evalRadiusSq = evalRadiusPx * evalRadiusPx;
+    const auto evalElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastLiveEvalTime).count();
+    const bool needEval = !m_hasLiveEvalPt ||
+                          profileJustResolved ||
+                          (evalDx * evalDx + evalDy * evalDy >= evalRadiusSq) ||
+                          (evalElapsedMs >= 25);
+
+    if (needEval) {
+        m_hasLiveEvalPt = true;
+        m_lastLiveEvalPt = { event.position.x, event.position.y };
+        m_lastLiveEvalTime = now;
+        m_cachedLiveEval = m_recognizer.currentEvaluation();
+        if (!m_cachedLiveEval.directions.empty() && !m_hasMovedBeyondThreshold) {
+            m_hasMovedBeyondThreshold = true;
+            m_pauseAnchorPt = { event.position.x, event.position.y };
+            m_pauseAnchorTime = now;
+        }
+        m_cachedScribbleCanceled = m_hasMovedBeyondThreshold && m_recognizer.isScribbleCanceled();
+        if (m_cachedScribbleCanceled) {
+            m_gestureConsumed = true;
+        }
+    }
+    const bool scribbleCanceledNow = m_cachedScribbleCanceled;
+    const std::vector<Direction>& dirs = m_cachedLiveEval.directions;
+
+    // 尚未跨过最小识别距离（且未满无语彩蛋阈值）前绝不唤醒轨迹覆盖层，只缓冲起笔与途经坐标
+    if (!m_hasMovedBeyondThreshold && elapsed < kGestureSpeechlessThresholdMs) {
+        if (showOverlay && showTrailLine && m_pendingTrailPoints.size() < 128) {
+            if (m_pendingTrailPoints.empty()) {
+                m_pendingTrailPoints.push_back({event.position.x, event.position.y});
+            } else {
+                const auto& prevPt = m_pendingTrailPoints.back();
+                const int pdx = event.position.x - prevPt.x;
+                const int pdy = event.position.y - prevPt.y;
+                if (pdx * pdx + pdy * pdy >= 4) {
+                    m_pendingTrailPoints.push_back({event.position.x, event.position.y});
+                }
+            }
+        }
+        if (callback) {
+            callback({}, dirs);
+        }
+        return;
+    }
+
+    if (showOverlay && !m_trailOverlayActivated) {
+        activateOverlayIfNeededLocked(false);
+    }
+
+    auto& trail = GestureTrailOverlay::instance();
+    if (showTrailLine && m_trailOverlayActivated) {
+        trail.addPoint(
+            static_cast<float>(event.position.x),
+            static_cast<float>(event.position.y)
+        );
+    }
+
+    if (elapsed >= kGestureSpeechlessThresholdMs) {
+        m_gestureConsumed = true;
+        if (showOverlay && m_trailOverlayActivated && !m_speechlessShownDuringTracking) {
+            // 连续画了 8 秒仍未松手：弹出红底 3 个大白点「无语」对话彩蛋，持续停留直到用户松手
+            m_speechlessShownDuringTracking = true;
+            trail.setRecognized(false);
+            trail.setLiveAction(kGestureSpeechlessMarker);
+            LOG_INFO("Gesture speechless easter egg triggered on move ({}ms)", elapsed);
+        }
+    } else if (scribbleCanceledNow) {
+        // 实时同步乱晃/打圈/超限反悔状态：立即撤销先前动作胶囊并置灰轨迹，杜绝画成乱麻还挂着旧动作名称
+        m_liveHadMatch = false;
+        m_liveHeldLabel.clear();
+        m_lastLiveCode.clear();
+        if (showOverlay && m_trailOverlayActivated) {
+            trail.setRecognized(false);
+            trail.setLiveAction("");
+        }
+    } else {
+        std::string bareCode = m_cachedLiveEval.code;
+        const int shapeThreshold = m_shapeMatchThreshold.load(std::memory_order_relaxed);
+        const bool shouldReevaluateShape =
+            needEval && shapeThreshold < 100 && m_recognizer.points().size() >= 2;
+        if (bareCode != m_lastLiveCode || shouldReevaluateShape || profileJustResolved) {
+            const bool codeChanged = (bareCode != m_lastLiveCode);
+            m_lastLiveCode = bareCode;
+            if (codeChanged) {
+                m_lastRecognizedDirections = dirs;
+            }
+
+            std::string liveLabel;
+            ResolvedGestureMatch resolved;
+            if (!dirs.empty() || (shapeThreshold < 100 && m_recognizer.points().size() >= 2)) {
+                const std::string requiredPrefix = formatFullGestureCode(
+                    m_gestureEdgeZone, m_gestureModifiers, m_activeTriggerDown, "");
+                const std::string fullCode = requiredPrefix + bareCode;
+                const auto* primaryTemplates =
+                    (m_compiledShapeReady && m_compiledShapePrefix == requiredPrefix)
+                        ? &m_compiledPrimaryShapes
+                        : nullptr;
+                const auto* bareTemplates =
+                    (primaryTemplates && m_compiledHasBareFallback)
+                        ? &m_compiledBareShapes
+                        : nullptr;
+                const bool liveBareFallback = shouldAllowBareRightFallback(
+                    m_activeProfile, m_fallbackProfile, requiredPrefix);
+                resolved = resolveGestureMappingWithShapeFallback(
+                    m_activeProfile, m_fallbackProfile,
+                    fullCode, bareCode, requiredPrefix,
+                    m_recognizer.points(), shapeThreshold, minSegDist,
+                    &m_cachedLiveEval.simplifiedSegments,
+                    m_trackingDpiScale,
+                    primaryTemplates,
+                    bareTemplates,
+                    liveBareFallback);
+
+                // B5.3: 仅精确方向命中允许触发 instantExecute（禁止对形状模糊兜底或首段裁噪中途抢跑执行）
+                if (resolved.mapping && !resolved.isShapeFallback && !resolved.isLeadingInertiaTrim &&
+                    resolved.mapping->instantExecute && !m_profileResolvedLocally) {
+                    if (m_contextWorker.joinable() && !m_contextResolved.load(std::memory_order_acquire)) {
+                        std::unique_lock ctxLock(m_contextResultMutex);
+                        m_contextResultCv.wait_for(ctxLock, std::chrono::milliseconds(15), [&]() {
+                            return m_contextResolved.load(std::memory_order_acquire);
+                        });
+                    }
+                    AsyncContextResult ctxRes;
+                    if (m_contextResolved.load(std::memory_order_acquire)) {
+                        std::lock_guard ctxLock(m_contextResultMutex);
+                        ctxRes = m_latestContextResult;
+                    } else {
+                        ctxRes = resolveContextInternal(m_previousForeground, m_gestureStartPt);
+                    }
+                    if (ctxRes.disabled || isTriggerDisabledInProfile(ctxRes.profile, m_fallbackProfile, m_activeTriggerDown, m_gestureEdgeZone)) {
+                        const MouseEventType trigger = m_activeTriggerDown;
+                        const bool downSuppressed = m_activeDownWasSuppressed;
+                        cancelTracking();
+                        reinjectTriggerClick(trigger, downSuppressed);
+                        return;
+                    }
+                    m_gestureStartWindow = ctxRes.targetWindow;
+                    m_activeProfile = ctxRes.profile;
+                    m_profileResolvedLocally = true;
+                    if (!m_activeProfile) {
+                        const MouseEventType trigger = m_activeTriggerDown;
+                        const bool downSuppressed = m_activeDownWasSuppressed;
+                        cancelTracking();
+                        reinjectTriggerClick(trigger, downSuppressed);
+                        return;
+                    }
+                    syncRecognizerHintsAndShapeCacheLocked(m_activeProfile, m_fallbackProfile, requiredPrefix);
+                    m_cachedLiveEval = m_recognizer.currentEvaluation();
+                    bareCode = m_cachedLiveEval.code;
+                    m_lastLiveCode = bareCode;
+                    m_lastRecognizedDirections = m_cachedLiveEval.directions;
+                    const std::string refreshedFullCode = requiredPrefix + bareCode;
+                    const bool refreshedBareFallback = shouldAllowBareRightFallback(
+                        m_activeProfile, m_fallbackProfile, requiredPrefix);
+                    resolved = resolveGestureMappingWithShapeFallback(
+                        m_activeProfile, m_fallbackProfile,
+                        refreshedFullCode, bareCode, requiredPrefix,
+                        m_recognizer.points(), shapeThreshold, minSegDist,
+                        &m_cachedLiveEval.simplifiedSegments,
+                        m_trackingDpiScale,
+                        &m_compiledPrimaryShapes,
+                        m_compiledHasBareFallback ? &m_compiledBareShapes : nullptr,
+                        refreshedBareFallback);
+                }
+
+                if (resolved.mapping) {
+                    if (showOverlay && m_trailOverlayActivated) {
+                        trail.setRecognized(true);
+                    }
+                    if (resolved.mapping->silentToast) {
+                        m_liveHadMatch = false;
+                        m_liveHeldLabel.clear();
+                        liveLabel.clear();
+                    } else {
+                        m_liveHadMatch = true;
+                        m_liveMatchTick = GetTickCount();
+                        m_liveHeldLabel = resolved.mapping->action.name;
+                        liveLabel = resolved.mapping->action.name;
+                    }
+                } else if (keepLiveGestureMatch(
+                               false, m_liveHadMatch,
+                               GetTickCount() - m_liveMatchTick,
+                               kLiveGestureMatchHoldMs)) {
+                    liveLabel = m_liveHeldLabel;
+                } else {
+                    m_liveHadMatch = false;
+                    m_liveHeldLabel.clear();
+                    if (showOverlay && m_trailOverlayActivated) trail.setRecognized(false);
+                    liveLabel.clear();
+                }
+            } else if (keepLiveGestureMatch(
+                           false, m_liveHadMatch,
+                           GetTickCount() - m_liveMatchTick,
+                           kLiveGestureMatchHoldMs)) {
+                liveLabel = m_liveHeldLabel;
+            } else {
+                m_liveHadMatch = false;
+                m_liveHeldLabel.clear();
+                if (showOverlay && m_trailOverlayActivated) trail.setRecognized(false);
+            }
+
+            if (showOverlay && m_trailOverlayActivated) {
+                trail.setLiveAction(liveLabel);
+            }
+
+            if (resolved.mapping && !resolved.isShapeFallback && !resolved.isLeadingInertiaTrim &&
+                resolved.mapping->instantExecute && !m_instantExecutedDuringTracking) {
+                m_instantExecutedDuringTracking = true;
+                m_gestureConsumed = true;
+                tools3000::core::TraceId::setCurrent(m_gestureTraceId);
+                LOG_INFO("Instant gesture executed during tracking: code={}, action={}",
+                         bareCode, resolved.mapping->action.name);
+                const bool isInstantScreenCaptureCmd =
+                    resolved.mapping->action.type == ActionType::BuiltinCommand &&
+                    (resolved.mapping->action.builtinCmd == BuiltinCommand::TakeScreenshot ||
+                     resolved.mapping->action.builtinCmd == BuiltinCommand::StartRecording);
+                if (showOverlay && m_trailOverlayActivated) {
+                    if (isInstantScreenCaptureCmd) {
+                        trail.hideImmediateAndSync(80);
+                    } else if (resolved.mapping->silentToast) {
+                        trail.setLiveAction("");
+                        trail.endTrail("");
+                    } else {
+                        trail.endTrail(resolved.mapping->action.name);
+                    }
+                }
+                const POINT endPt = { event.position.x, event.position.y };
+                m_gestureEndPt = endPt;
+                executeActionInternal(
+                    resolved.mapping->action,
+                    m_gestureStartWindow,
+                    m_previousForeground,
+                    m_gestureStartPt,
+                    endPt,
+                    m_gestureEdgeZone != ScreenEdgeZone::None);
+                if (callback) {
+                    callback({}, dirs);
+                }
+                return;
+            }
+        }
+    }
+
+    if (callback) {
+        callback({}, dirs);
+    }
+}
+
+void GestureEngine::endTracking(const MouseEvent& event) {
+    MouseHook::instance().resetTriggerState();
+
+    const MouseEventType triggerSnap = m_activeTriggerDown;
+    const bool downSuppressed = m_activeDownWasSuppressed;
+    const bool overlayWasActivated = m_trailOverlayActivated;
+
+    auto clearTrackingSessionFields = [this]() {
+        m_wheelExecutedDuringTracking = false;
+        m_instantExecutedDuringTracking = false;
+        m_pauseCanceledDuringTracking = false;
+        m_speechlessShownDuringTracking = false;
+        m_pauseAnchorPt = {0, 0};
+        m_pauseAnchorTime = {};
+        m_hasMovedBeyondThreshold = false;
+        m_trailOverlayActivated = false;
+        m_pendingTrailPoints.clear();
+        m_gestureConsumed = false;
+        m_activeDownWasSuppressed = false;
+        m_observedPhysicalTriggerDown = false;
+        m_enteredHigherIntegrityDuringTracking = false;
+        m_activeProfile.reset();
+        m_fallbackProfile.reset();
+        m_lastRecognizedDirections.clear();
+        m_lastLiveCode.clear();
+        m_liveHeldLabel.clear();
+        m_liveHadMatch = false;
+        m_liveMatchTick = 0;
+        m_hasLiveEvalPt = false;
+        m_lastLiveEvalPt = {0, 0};
+        m_cachedLiveEval = {};
+        m_cachedScribbleCanceled = false;
+        m_trackingDpiScale = 1.0;
+        m_compiledShapeReady = false;
+        m_compiledShapePrefix.clear();
+        m_compiledHasBareFallback = false;
+        m_compiledPrimaryShapes.clear();
+        m_compiledBareShapes.clear();
+        m_profileResolvedLocally = false;
+        m_gestureStartWindow = nullptr;
+        m_previousForeground = nullptr;
+        m_activeTriggerDown = MouseEventType::Move;
+        m_activeTriggerUp = MouseEventType::Move;
+        m_contextResolved.store(false, std::memory_order_release);
+        m_contextEpoch.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    if (m_instantExecutedDuringTracking) {
+        clearTrackingSessionFields();
+        m_state = GestureState::Idle;
+        LOG_DEBUG("Gesture tracking ended after instantExecute; release suppressed");
+        return;
+    }
+
+    if (m_pauseCanceledDuringTracking) {
+        clearTrackingSessionFields();
+        m_state = GestureState::Idle;
+        LOG_DEBUG("Gesture tracking ended after pause-to-cancel; action and context menu suppressed");
+        return;
+    }
+
+    if (m_wheelExecutedDuringTracking) {
+        // 滚轮手势已在 handleWheelGesture 内自行处理提示胶囊淡出或隐藏，
+        // 绝不再无条件 hide() 秒杀刚弹出的滚轮动作提示；仅清理残留的未结束轨迹线。
+        if (overlayWasActivated && hasOverlayVisuals()) {
+            GestureTrailOverlay::instance().hide();
+        }
+        clearTrackingSessionFields();
+        m_state = GestureState::Idle;
+        LOG_INFO("手势追踪结束: 滚轮手势已执行，成功抑制右键上下文菜单");
+        return;
+    }
+
+    // 等待异步上下文解析就绪 (最多等待 15ms，无工作线程时直接同步解析)
+    if (!m_contextResolved.load(std::memory_order_acquire)) {
+        if (m_contextWorker.joinable()) {
+            std::unique_lock lock(m_contextResultMutex);
+            m_contextResultCv.wait_for(lock, std::chrono::milliseconds(15), [&]() {
+                return m_contextResolved.load(std::memory_order_acquire);
+            });
+        } else {
+            const AsyncContextResult syncRes = resolveContextInternal(m_previousForeground, m_gestureStartPt);
+            std::lock_guard lock(m_contextResultMutex);
+            m_latestContextResult = syncRes;
+            m_contextResolved.store(true, std::memory_order_release);
+        }
+    }
+
+    if (m_contextResolved.load(std::memory_order_acquire)) {
+        AsyncContextResult res;
+        {
+            std::lock_guard lock(m_contextResultMutex);
+            res = m_latestContextResult;
+        }
+        if (res.disabled || isTriggerDisabledInProfile(res.profile, m_fallbackProfile, triggerSnap, m_gestureEdgeZone)) {
+            const bool wasConsumed = m_gestureConsumed;
+            LOG_INFO("手势抬起检测到当前窗口在手势黑名单或全屏放行，还原为原生点击");
+            clearTrackingSessionFields();
+            m_state = GestureState::Idle;
+            if (overlayWasActivated && hasOverlayVisuals()) GestureTrailOverlay::instance().hide();
+            if (!wasConsumed && downSuppressed) {
+                reinjectTriggerClick(triggerSnap, downSuppressed);
+            }
+            return;
+        }
+        m_gestureStartWindow = res.targetWindow;
+        m_activeProfile = res.profile;
+    }
+
+    auto activeProfileSnapshot = m_activeProfile;
+    HWND startWindow = m_gestureStartWindow;
+    HWND previousForeground = m_previousForeground;
+    const POINT startPt = m_gestureStartPt;
+    const POINT endPt = { event.position.x, event.position.y };
+    m_gestureEndPt = endPt;
+    const uint8_t gestureModsSnap = m_gestureModifiers;
+    const ScreenEdgeZone edgeZoneSnap = m_gestureEdgeZone;
+    const bool movedBeyondThresholdSnap = m_hasMovedBeyondThreshold;
+    bool wasConsumed = m_gestureConsumed;
+
+    // 恢复本次手势的 TraceId (按下/移动/抬起跨多次钩子回调, 期间可能被其它操作改写)
+    tools3000::core::TraceId::setCurrent(m_gestureTraceId);
+
+    auto now = std::chrono::steady_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_trackingStartTime).count();
+
+    // 如果连续绘制超过 8 秒（或追踪期间已触发红底三白点无语态）用户才松手：
+    // 结束手势，红底 3 个大白点「无语」彩蛋停留并平滑淡出，不执行任何动作，且已消费手势不回放点击
+    if (m_speechlessShownDuringTracking || elapsed >= kGestureSpeechlessThresholdMs) {
+        LOG_WARN("Gesture exceeded speechless threshold ({}ms) on release; fading out red-dots indicator", elapsed);
+        clearTrackingSessionFields();
+        m_state = GestureState::Idle;
+        if (hasOverlayVisuals()) {
+            auto& trail = GestureTrailOverlay::instance();
+            if (!overlayWasActivated) {
+                trail.beginTrail();
+            }
+            trail.setRecognized(false);
+            trail.endTrail(kGestureSpeechlessMarker);
+        }
+        return;
+    }
+
+    const int64_t endDx = static_cast<int64_t>(event.position.x) - static_cast<int64_t>(startPt.x);
+    const int64_t endDy = static_cast<int64_t>(event.position.y) - static_cast<int64_t>(startPt.y);
+    const int minSegDist = m_minSegmentDistance.load(std::memory_order_relaxed);
+    const int shapeThreshold = m_shapeMatchThreshold.load(std::memory_order_relaxed);
+    const double trackingDpiScaleSnap = m_trackingDpiScale;
+    const double scaledMinSegPx = m_recognizer.scaledMinSegmentDistancePx();
+    const bool exceededThreshold = movedBeyondThresholdSnap ||
+                                   (static_cast<double>(endDx * endDx + endDy * endDy) >= scaledMinSegPx * scaledMinSegPx);
+
+    // 生成带边缘与修饰键前缀的手势编码，并确保松手前已按最终活跃 Profile 同步斜向感知提示与预编译模板
+    const std::string requiredPrefix = formatFullGestureCode(edgeZoneSnap, gestureModsSnap, triggerSnap, "");
+    auto profile = activeProfileSnapshot ? activeProfileSnapshot : resolveProfile(startWindow);
+    const auto fallback = m_fallbackProfile ? m_fallbackProfile : getProfile("default");
+    if (profile) {
+        if (!m_profileResolvedLocally || !m_compiledShapeReady || m_compiledShapePrefix != requiredPrefix) {
+            syncRecognizerHintsAndShapeCacheLocked(profile, fallback, requiredPrefix);
+        }
+    }
+
+    m_recognizer.addPoint(event.position.x, event.position.y);
+    const std::vector<TrackPoint> rawPointsSnap = m_recognizer.points();
+    const bool scribbleCanceled = m_recognizer.isScribbleCanceled();
+    auto result = m_recognizer.finalize();
+    const bool hasValidResult = result && result->isValid();
+    if (scribbleCanceled || (exceededThreshold && !hasValidResult)) {
+        wasConsumed = true;
+    }
+
+    const bool hasCompiledSnap = m_compiledShapeReady && m_compiledShapePrefix == requiredPrefix;
+    const bool compiledHasBareSnap = m_compiledHasBareFallback;
+    std::vector<CompiledShapeTemplate> compiledPrimarySnap = std::move(m_compiledPrimaryShapes);
+    std::vector<CompiledShapeTemplate> compiledBareSnap = std::move(m_compiledBareShapes);
+
+    clearTrackingSessionFields();
+
+    // 屏幕边缘中键单击独立精确匹配（仅当未超移动阈值、未涂抹取消、未执行滚轮/瞬发/停顿取消时触发；
+    // 绝不走形状模糊匹配，也绝不回退裸右键；未命中则优雅走下方原生中键点击回放）。
+    if (!exceededThreshold && !scribbleCanceled && !wasConsumed &&
+        triggerSnap == MouseEventType::MiddleDown && edgeZoneSnap != ScreenEdgeZone::None) {
+        if (profile && isEdgeMiddleClickEnabledInProfile(profile, fallback, edgeZoneSnap)) {
+            const std::string clickCode = formatFullGestureCode(
+                edgeZoneSnap, gestureModsSnap, MouseEventType::MiddleDown, "Click");
+            if (const auto matchedClick = lookupExactEdgeClickMapping(profile, fallback, clickCode)) {
+                const GestureAction& action = matchedClick->action;
+                LOG_INFO("Gesture edge middle-click executed: fullCode={}, action={}, profile={}",
+                         clickCode, action.name, profile->name());
+
+                const bool isLiveOsdClickCmd =
+                    action.type == ActionType::BuiltinCommand &&
+                    (action.builtinCmd == BuiltinCommand::BrightnessUp ||
+                     action.builtinCmd == BuiltinCommand::BrightnessDown ||
+                     action.builtinCmd == BuiltinCommand::AppVolumeUp ||
+                     action.builtinCmd == BuiltinCommand::AppVolumeDown ||
+                     action.builtinCmd == BuiltinCommand::AppVolumeMute ||
+                     action.builtinCmd == BuiltinCommand::DisableGesturesForCurrentApp);
+
+                const bool isScreenCaptureClickCmd =
+                    action.type == ActionType::BuiltinCommand &&
+                    (action.builtinCmd == BuiltinCommand::TakeScreenshot ||
+                     action.builtinCmd == BuiltinCommand::StartRecording);
+
+                if (hasOverlayVisuals()) {
+                    auto& trail = GestureTrailOverlay::instance();
+                    if (isScreenCaptureClickCmd) {
+                        if (overlayWasActivated) {
+                            trail.hideImmediateAndSync(80);
+                        }
+                    } else if (matchedClick->silentToast || isLiveOsdClickCmd) {
+                        if (overlayWasActivated) {
+                            trail.setLiveAction("");
+                            trail.endTrail("");
+                        }
+                    } else if (m_showActionHint.load(std::memory_order_acquire)) {
+                        if (!overlayWasActivated) {
+                            trail.beginTrail();
+                        }
+                        trail.setRecognized(true);
+                        trail.endTrail(action.name);
+                    } else if (overlayWasActivated) {
+                        trail.endTrail("");
+                    }
+                }
+
+                executeActionInternal(
+                    action,
+                    startWindow,
+                    previousForeground,
+                    startPt,
+                    endPt,
+                    true);
+                m_state = GestureState::Idle;
+                return;
+            }
+            LOG_DEBUG("Gesture edge middle-click unmatched; reinjecting native middle click: fullCode={}", clickCode);
+        }
+    }
+
+    // 该边缘仅启用中键单击（未启用边缘滑动）且移动已超阈值：按取消处理，绝不误触发单击或未开启的滑动手势
+    if (exceededThreshold && triggerSnap == MouseEventType::MiddleDown && edgeZoneSnap != ScreenEdgeZone::None &&
+        !isEdgeMiddleSlideEnabledInProfile(profile, fallback, edgeZoneSnap)) {
+        if (overlayWasActivated && hasOverlayVisuals()) {
+            GestureTrailOverlay::instance().hide();
+        }
+        m_state = GestureState::Idle;
+        LOG_DEBUG("Gesture edge middle-click canceled after moving beyond threshold without edge slide enabled");
+        return;
+    }
+
+    const bool allowShapeOnlyFallback =
+        !hasValidResult && exceededThreshold && !scribbleCanceled &&
+        shapeThreshold < 100 && rawPointsSnap.size() >= 2;
+
+    if (!hasValidResult && !allowShapeOnlyFallback) {
+        m_state = GestureState::Idle;
+        if (overlayWasActivated && hasOverlayVisuals()) GestureTrailOverlay::instance().hide();
+        if (!wasConsumed && downSuppressed) {
+            // 轨迹未超过起始阈值且未涂抹取消：视为普通点击，补发被吞掉的触发键点击
+            reinjectTriggerClick(triggerSnap, downSuppressed);
+            LOG_TRACE("手势追踪结束: 轨迹太短，还原为普通点击");
+        } else {
+            LOG_DEBUG("Gesture canceled after exceeding threshold/scribble or pass-through trigger; context menu suppressed");
+        }
+        return;
+    }
+
+    const std::string bareCode = hasValidResult ? result->code : std::string{};
+    const std::string fullCode = requiredPrefix + bareCode;
+
+    if (hasValidResult) {
+        LOG_INFO("手势识别成功: code={}, fullCode={}, arrows={}, 点数={}, 距离={:.0f}px",
+                 bareCode, fullCode, result->toArrowString(), result->rawPoints.size(), result->totalDistance);
+        LOG_DEBUG("Gesture diagnostic: code={}, fullCode={}, dur={}ms, minSeg={}px, shapeThresh={}%, {}",
+                  bareCode, fullCode, elapsed, minSegDist, shapeThreshold, result->formatDiagnosticSummary());
+    }
+
+    if (!profile || isTriggerDisabledInProfile(profile, fallback, triggerSnap, edgeZoneSnap)) {
+        // 手势在当前窗口被禁用（或该目标配置集显式禁用了本次触发键）→ 仅在未消费且初始按下确被吞没时还原为普通点击
+        m_state = GestureState::Idle;
+        if (overlayWasActivated && hasOverlayVisuals()) GestureTrailOverlay::instance().endTrail();
+        if (!wasConsumed && downSuppressed) {
+            reinjectTriggerClick(triggerSnap, downSuppressed);
+        }
+        LOG_DEBUG("手势在当前窗口被禁用");
+        return;
+    }
+
+    const bool finalBareFallback = shouldAllowBareRightFallback(profile, fallback, requiredPrefix);
+    const ResolvedGestureMatch resolved = resolveGestureMappingWithShapeFallback(
+        profile, fallback, fullCode, bareCode, requiredPrefix,
+        hasValidResult ? result->rawPoints : rawPointsSnap,
+        shapeThreshold, minSegDist,
+        hasValidResult ? &result->simplifiedSegments : nullptr,
+        trackingDpiScaleSnap,
+        hasCompiledSnap ? &compiledPrimarySnap : nullptr,
+        (hasCompiledSnap && compiledHasBareSnap) ? &compiledBareSnap : nullptr,
+        finalBareFallback);
+
+    if (resolved.mapping) {
+        const GestureAction& action = resolved.mapping->action;
+        const std::string matchedCode = resolved.matchedCode.empty() ? fullCode : resolved.matchedCode;
+        if (resolved.isLeadingInertiaTrim) {
+            LOG_INFO("Gesture matched via leading-inertia trim: rawCode={}, trimmedCode={}, matchedCode={}, leadingLen={:.0f}px, action={}",
+                     bareCode, resolved.trimmedCode, matchedCode, resolved.trimmedLeadingLen, action.name);
+        } else if (resolved.isShapeFallback) {
+            LOG_INFO("Gesture matched via shape similarity fallback: rawCode={}, matchedCode={}, similarity={}%, runnerUp={}({}%), threshold={}%, action={}",
+                     bareCode, matchedCode, resolved.shapeSimilarity,
+                     resolved.shapeDiag.top2Code.empty() ? "none" : resolved.shapeDiag.top2Code,
+                     resolved.shapeDiag.top2Percent, shapeThreshold, action.name);
+        }
+        LOG_INFO("执行手势动作: gesture={}, matchedCode={}, action={}, profile={}",
+                 hasValidResult ? result->toArrowString() : matchedCode, matchedCode, action.name, profile->name());
+
+        const bool isLiveOsdStrokeCmd =
+            action.type == ActionType::BuiltinCommand &&
+            (action.builtinCmd == BuiltinCommand::BrightnessUp ||
+             action.builtinCmd == BuiltinCommand::BrightnessDown ||
+             action.builtinCmd == BuiltinCommand::AppVolumeUp ||
+             action.builtinCmd == BuiltinCommand::AppVolumeDown ||
+             action.builtinCmd == BuiltinCommand::AppVolumeMute ||
+             action.builtinCmd == BuiltinCommand::DisableGesturesForCurrentApp);
+
+        const bool isScreenCaptureCmd =
+            action.type == ActionType::BuiltinCommand &&
+            (action.builtinCmd == BuiltinCommand::TakeScreenshot ||
+             action.builtinCmd == BuiltinCommand::StartRecording);
+
+        // B5.4: silentToast 为真或命令自带原生实时 OSD（如亮度/当前应用音量）时静默淡出轨迹；
+        // 对截图/录屏类命令，必须跳过淡出动画并执行同步清屏 + DwmFlush 屏障，彻底根绝轨迹残影被截入底图。
+        if (hasOverlayVisuals()) {
+            auto& trail = GestureTrailOverlay::instance();
+            if (isScreenCaptureCmd) {
+                trail.hideImmediateAndSync(80);
+            } else if (resolved.mapping->silentToast || isLiveOsdStrokeCmd) {
+                if (overlayWasActivated) {
+                    trail.setLiveAction("");
+                    trail.endTrail("");
+                }
+            } else {
+                if (!overlayWasActivated) {
+                    trail.beginTrail();
+                    if (m_trailVisible.load(std::memory_order_relaxed)) {
+                        for (const auto& pt : rawPointsSnap) {
+                            trail.addPoint(static_cast<float>(pt.x), static_cast<float>(pt.y));
+                        }
+                    }
+                    trail.setRecognized(true);
+                }
+                trail.endTrail(action.name);
+            }
+        }
+
+        executeActionInternal(
+            action,
+            startWindow,
+            previousForeground,
+            startPt,
+            endPt,
+            edgeZoneSnap != ScreenEdgeZone::None);
+    } else {
+        // 未绑定：轨迹保持灰色并淡出即可，不再弹出「未绑定」卡片。
+        LOG_INFO("未找到手势映射: fullCode={}, bareCode={}", fullCode, bareCode);
+        if (shapeThreshold < 100 && !resolved.shapeDiag.top1Code.empty()) {
+            LOG_INFO("Gesture unmatched shape diagnostics: rawCode={}, top1={}({}%), top2={}({}%), threshold={}%, ambiguous={}",
+                     bareCode, resolved.shapeDiag.top1Code, resolved.shapeDiag.top1Percent,
+                     resolved.shapeDiag.top2Code.empty() ? "none" : resolved.shapeDiag.top2Code,
+                     resolved.shapeDiag.top2Percent, shapeThreshold,
+                     resolved.shapeDiag.rejectedByAmbiguity ? "true" : "false");
+        }
+        if (overlayWasActivated && hasOverlayVisuals()) {
+            GestureTrailOverlay::instance().setRecognized(false);
+            GestureTrailOverlay::instance().endTrail();
+        }
+    }
+
+    m_state = GestureState::Idle;
+}
+
+void GestureEngine::executeActionInternal(
+    const GestureAction& action,
+    HWND startWindow,
+    HWND previousForeground,
+    POINT startPt,
+    POINT endPt,
+    bool isEdgeTriggered) {
+    // 屏幕边缘触发的当前应用音量控制：直接锁定前台应用（绝不按屏幕边缘像素命中后台最大化窗口），
+    // 并零焦无阻塞异步派发至 WASAPI 引擎，防止边缘滚轮串窗或焦点抖动。
+    if (isEdgeTriggered &&
+        action.type == ActionType::BuiltinCommand &&
+        (action.builtinCmd == BuiltinCommand::AppVolumeUp ||
+         action.builtinCmd == BuiltinCommand::AppVolumeDown ||
+         action.builtinCmd == BuiltinCommand::AppVolumeMute)) {
+        HWND edgeTarget = (previousForeground && IsWindow(previousForeground))
+            ? previousForeground
+            : GetForegroundWindow();
+        enqueueAction(action, m_gestureTraceId, edgeTarget);
+        return;
+    }
+
+    HWND keyTarget = nullptr;
+    const auto targetMode = m_targetMode.load(std::memory_order_acquire);
+    if (targetMode == GestureTargetMode::Foreground) {
+        keyTarget = static_cast<HWND>(resolveGestureKeyTarget(
+            previousForeground, nullptr, nullptr));
+    } else {
+        keyTarget = static_cast<HWND>(resolveGestureKeyTarget(
+            startWindow, nullptr, nullptr));
+    }
+
+    const bool isGlobal = (action.type == ActionType::BuiltinCommand &&
+                           (action.builtinCmd == BuiltinCommand::PrevVirtualDesktop ||
+                            action.builtinCmd == BuiltinCommand::NextVirtualDesktop ||
+                            action.builtinCmd == BuiltinCommand::SwitchDesktop ||
+                            action.builtinCmd == BuiltinCommand::ShowDesktop ||
+                            action.builtinCmd == BuiltinCommand::TaskView ||
+                            action.builtinCmd == BuiltinCommand::LockScreen ||
+                            action.builtinCmd == BuiltinCommand::ShowStartMenu ||
+                            action.builtinCmd == BuiltinCommand::MediaNext ||
+                            action.builtinCmd == BuiltinCommand::MediaPrev ||
+                            action.builtinCmd == BuiltinCommand::MediaPlayPause ||
+                            action.builtinCmd == BuiltinCommand::VolumeUp ||
+                            action.builtinCmd == BuiltinCommand::VolumeDown ||
+                            action.builtinCmd == BuiltinCommand::VolumeMute ||
+                            action.builtinCmd == BuiltinCommand::BrightnessUp ||
+                            action.builtinCmd == BuiltinCommand::BrightnessDown)) ||
+                          (action.type == ActionType::SendKeys && action.keyStroke.isGlobalAction());
+
+    if (isGlobal) {
+        if (action.type == ActionType::BuiltinCommand &&
+            BuiltinCommandDispatcher::instance().hasHandler(action.builtinCmd)) {
+            GestureAction act = action;
+            const std::string traceId = m_gestureTraceId;
+            if (!tools3000::core::MainThreadDispatcher::instance().postDeferred([act, traceId]() {
+                    tools3000::core::TraceId::setCurrent(traceId);
+                    LOG_DEBUG("手势动作开始执行(输入线程): action={}, type={}, targetHwnd=0x{:X}",
+                              act.name, static_cast<int>(act.type), 0);
+                    try {
+                        act.execute(nullptr);
+                        LOG_DEBUG("手势动作执行完毕: action={}", act.name);
+                    } catch (const std::exception& e) {
+                        LOG_ERROR("手势动作执行异常: action={}, error={}", act.name, e.what());
+                    } catch (...) {
+                        LOG_ERROR("手势动作执行未知异常: action={}", act.name);
+                    }
+                })) {
+                enqueueAction(action, m_gestureTraceId, nullptr);
+            }
+        } else {
+            enqueueAction(action, m_gestureTraceId, nullptr);
+        }
+        return;
+    }
+
+    if (gestureActionNeedsInputThread(action.type)) {
+        GestureAction act = action;
+        const std::string traceId = m_gestureTraceId;
+        auto selectAndRun = [this, act, startPt, endPt, keyTarget, previousForeground, targetMode](bool onInputThread) {
+            GestureTrailOverlay::instance().yieldZOrderForInput();
+            HWND underStart = static_cast<HWND>(
+                windowFromPointSkippingGestureOverlay(startPt.x, startPt.y));
+            HWND underEnd = static_cast<HWND>(
+                windowFromPointSkippingGestureOverlay(endPt.x, endPt.y));
+            const int slot = pickGestureTargetSlot(
+                targetMode,
+                underStart != nullptr,
+                underEnd != nullptr,
+                previousForeground != nullptr);
+            HWND hwnd = nullptr;
+            if (slot == 0) hwnd = underStart;
+            else if (slot == 1) hwnd = underEnd;
+            else if (slot == 2) hwnd = previousForeground;
+            if (!hwnd) hwnd = keyTarget;
+            if (hwnd) {
+                std::lock_guard lock(m_mutex);
+                m_lastExternalWindow = hwnd;
+            }
+            LOG_DEBUG("手势选窗: mode={} start=({},{}) end=({},{}) hwnd=0x{:X} class={} exe={}",
+                      gestureTargetModeKey(targetMode),
+                      startPt.x, startPt.y, endPt.x, endPt.y,
+                      reinterpret_cast<uintptr_t>(hwnd),
+                      hwnd ? tools3000::core::WinUtils::wstringToUtf8(
+                                 tools3000::core::WinUtils::getWindowClassName(hwnd)) : "",
+                      hwnd ? tools3000::core::WinUtils::getProcessNameFromWindow(hwnd) : "");
+            if (onInputThread) {
+                LOG_DEBUG("手势动作开始执行(输入线程): action={}, type={}, targetHwnd=0x{:X}",
+                          act.name, static_cast<int>(act.type),
+                          reinterpret_cast<uintptr_t>(hwnd));
+            } else {
+                LOG_DEBUG("手势动作开始执行(后台队列): action={}, type={}, targetHwnd=0x{:X}",
+                          act.name, static_cast<int>(act.type),
+                          reinterpret_cast<uintptr_t>(hwnd));
+            }
+            try {
+                act.execute(hwnd);
+                LOG_DEBUG("手势动作执行完毕: action={}", act.name);
+            } catch (const std::exception& e) {
+                LOG_ERROR("手势动作执行异常: action={}, error={}", act.name, e.what());
+            } catch (...) {
+                LOG_ERROR("手势动作执行未知异常: action={}", act.name);
+            }
+        };
+
+        // 应用级已注册 Handler 的非阻塞内置命令 (如截图/呼出搜索/轮盘) 保持 UI 输入线程即刻响应；
+        // SendKeys 及含剪贴板/修饰键等待的键盘合成命令一律进入后台工作线程执行，绝不阻塞消息泵。
+        const bool isAppBuiltinWithHandler =
+            action.type == ActionType::BuiltinCommand &&
+            BuiltinCommandDispatcher::instance().hasHandler(action.builtinCmd);
+        if (isAppBuiltinWithHandler) {
+            if (!tools3000::core::MainThreadDispatcher::instance().postDeferred(
+                    [selectAndRun, traceId]() {
+                        tools3000::core::TraceId::setCurrent(traceId);
+                        selectAndRun(true);
+                    })) {
+                if (m_actionWorker.joinable()) {
+                    enqueueCustomAction(traceId, [selectAndRun]() { selectAndRun(false); });
+                } else {
+                    enqueueAction(action, m_gestureTraceId, keyTarget);
+                }
+            }
+        } else if (m_actionWorker.joinable()) {
+            enqueueCustomAction(traceId, [selectAndRun]() { selectAndRun(false); });
+        } else {
+            enqueueAction(action, m_gestureTraceId, keyTarget);
+        }
+    } else {
+        enqueueAction(action, m_gestureTraceId, keyTarget);
+    }
+}
+
+bool GestureEngine::handleWheelGesture(const MouseEvent& event) {
+    const bool isTracking = (m_state.load(std::memory_order_relaxed) != GestureState::Idle);
+    if (isTracking && m_pauseCanceledDuringTracking) {
+        return false;
+    }
+
+    // 等待异步上下文解析就绪 (最多等待 50ms)
+    // 仅在手势追踪中才需等待异步上下文解析就绪；
+    // 在 Idle 状态下的独立边缘滚轮手势未派发异步上下文任务，跳过 50ms 盲等以杜绝连续滚动时的累积卡顿
+    if (isTracking && !m_contextResolved.load(std::memory_order_acquire)) {
+        std::unique_lock lock(m_contextResultMutex);
+        m_contextResultCv.wait_for(lock, std::chrono::milliseconds(50), [&]() {
+            return m_contextResolved.load(std::memory_order_acquire);
+        });
+    }
+
+    if (isTracking && m_contextResolved.load(std::memory_order_acquire)) {
+        AsyncContextResult res;
+        {
+            std::lock_guard lock(m_contextResultMutex);
+            res = m_latestContextResult;
+        }
+        if (res.disabled) {
+            LOG_INFO("手势异步检测命中黑名单或全屏独占，放行滚轮事件");
+            return false;
+        }
+        m_gestureStartWindow = res.targetWindow;
+        m_activeProfile = res.profile;
+    }
+
+    const std::string bareCode = (event.type == MouseEventType::WheelUp) ? "WheelUp" : "WheelDown";
+    const std::string fullCode = formatFullGestureCode(
+        m_gestureEdgeZone, m_gestureModifiers, m_activeTriggerDown, bareCode);
+
+    auto profile = m_activeProfile ? m_activeProfile : resolveProfile(m_gestureStartWindow);
+    if (!profile) {
+        LOG_DEBUG("手势在当前窗口被禁用");
+        return false;
+    }
+
+    const auto fallback = getProfile("default");
+    const std::string wheelPrefix = formatFullGestureCode(
+        m_gestureEdgeZone, m_gestureModifiers, m_activeTriggerDown, "");
+    const bool allowWheelBareFallback = shouldAllowBareRightFallback(profile, fallback, wheelPrefix);
+    const std::optional<GestureMapping> matchedMapping =
+        lookupGestureMapping(profile, fallback, fullCode, bareCode, allowWheelBareFallback);
+    if (!matchedMapping) {
+        LOG_INFO("未找到手势映射: fullCode={}, bareCode={}", fullCode, bareCode);
+        return false;
+    }
+
+    const GestureAction& action = matchedMapping->action;
+    const std::string matchedCode = matchedMapping->gestureCode.empty() ? fullCode : matchedMapping->gestureCode;
+    LOG_INFO("执行手势动作: gesture={}, matchedCode={}, action={}, profile={}",
+             bareCode, matchedCode, action.name, profile->name());
+
+    // 虚拟桌面切换防抖节流：若为虚拟桌面切换命令，设置最小切换时间间隔 (120ms)，
+    // 杜绝快速滚轮滚动并发轰炸 Windows DWM / Shell 输入队列导致按键释放丢失与粘滞
+    if (action.type == ActionType::BuiltinCommand &&
+        (action.builtinCmd == BuiltinCommand::PrevVirtualDesktop ||
+         action.builtinCmd == BuiltinCommand::NextVirtualDesktop ||
+         action.builtinCmd == BuiltinCommand::SwitchDesktop)) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - m_lastDesktopSwitchTime).count();
+        if (isDesktopSwitchThrottled(elapsed, 120)) {
+            LOG_DEBUG("滚轮切换虚拟桌面节流中 (间隔 {}ms < 120ms)，抑制过频切换", elapsed);
+            return true; // 拦截滚轮滚动，防止漏给底层应用，但跳过重复按键注入
+        }
+        m_lastDesktopSwitchTime = now;
+    }
+
+    if (isTracking) {
+        m_wheelExecutedDuringTracking = true;
+        m_gestureConsumed = true;
+    }
+
+    const bool isLiveOsdWheelCmd =
+        action.type == ActionType::BuiltinCommand &&
+        (action.builtinCmd == BuiltinCommand::BrightnessUp ||
+         action.builtinCmd == BuiltinCommand::BrightnessDown ||
+         action.builtinCmd == BuiltinCommand::AppVolumeUp ||
+         action.builtinCmd == BuiltinCommand::AppVolumeDown ||
+         action.builtinCmd == BuiltinCommand::AppVolumeMute);
+    if (isLiveOsdWheelCmd) {
+        if (isTracking && m_trailOverlayActivated && hasOverlayVisuals()) {
+            GestureTrailOverlay::instance().hide();
+            m_trailOverlayActivated = false;
+        }
+    } else if (hasOverlayVisuals()) {
+        auto& trail = GestureTrailOverlay::instance();
+        if (matchedMapping->silentToast) {
+            if (m_trailOverlayActivated) {
+                trail.setLiveAction("");
+                trail.endTrail("");
+                m_trailOverlayActivated = false;
+            }
+        } else if (m_showActionHint.load(std::memory_order_acquire)) {
+            // 无论之前是否激活覆盖层，都先安全开启新 epoch（消除 hideRequested 吞帧与旧轨迹残留）再展示动作提示
+            if (!m_trailOverlayActivated) {
+                trail.beginTrail();
+            }
+            trail.endTrail(action.name);
+            m_trailOverlayActivated = false;
+        } else if (m_trailOverlayActivated) {
+            trail.endTrail("");
+            m_trailOverlayActivated = false;
+        }
+    }
+
+    const POINT currentPt = { event.position.x, event.position.y };
+    executeActionInternal(
+        action,
+        m_gestureStartWindow,
+        m_previousForeground,
+        m_gestureStartPt,
+        currentPt,
+        m_gestureEdgeZone != ScreenEdgeZone::None);
+
+    return true;
+}
+
+void GestureEngine::enqueueAction(GestureAction action, std::string traceId, HWND targetWindow) {
+    if (!m_actionWorker.joinable()) {
+        tools3000::core::TraceId::setCurrent(traceId);
+        action.execute(targetWindow);
+        return;
+    }
+    {
+        std::lock_guard lock(m_actionMutex);
+        // Bound the queue so a stuck external action cannot grow memory forever.
+        if (m_actionQueue.size() >= 32) {
+            LOG_WARN("手势动作队列已满，丢弃最旧动作");
+            m_actionQueue.pop_front();
+        }
+        m_actionQueue.push_back({std::move(action), std::move(traceId), targetWindow, nullptr});
+    }
+    m_actionCv.notify_one();
+}
+
+void GestureEngine::enqueueCustomAction(std::string traceId, std::function<void()> task) {
+    if (!task) {
+        return;
+    }
+    if (!m_actionWorker.joinable()) {
+        tools3000::core::TraceId::setCurrent(traceId);
+        task();
+        return;
+    }
+    {
+        std::lock_guard lock(m_actionMutex);
+        if (m_actionQueue.size() >= 32) {
+            LOG_WARN("手势动作队列已满，丢弃最旧动作");
+            m_actionQueue.pop_front();
+        }
+        ActionJob job;
+        job.traceId = std::move(traceId);
+        job.customTask = std::move(task);
+        m_actionQueue.push_back(std::move(job));
+    }
+    m_actionCv.notify_one();
+}
+
+void GestureEngine::actionWorkerLoop(std::stop_token stopToken) {
+    while (!stopToken.stop_requested()) {
+        ActionJob job;
+        {
+            std::unique_lock lock(m_actionMutex);
+            if (!m_actionCv.wait(lock, stopToken,
+                                 [this]() { return !m_actionQueue.empty(); })) {
+                break;
+            }
+            job = std::move(m_actionQueue.front());
+            m_actionQueue.pop_front();
+        }
+
+        tools3000::core::TraceId::setCurrent(job.traceId);
+        if (job.customTask) {
+            job.customTask();
+            continue;
+        }
+        LOG_DEBUG("手势动作开始执行(后台队列): action={}, type={}, targetHwnd=0x{:X}",
+                  job.action.name, static_cast<int>(job.action.type),
+                  reinterpret_cast<uintptr_t>(job.targetWindow));
+        try {
+            job.action.execute(job.targetWindow);
+            LOG_DEBUG("手势动作执行完毕: action={}", job.action.name);
+        } catch (const std::exception& e) {
+            LOG_ERROR("手势动作执行异常: action={}, error={}", job.action.name, e.what());
+        } catch (...) {
+            LOG_ERROR("手势动作执行未知异常: action={}", job.action.name);
+        }
+    }
+}
+
+// 把被吞掉的触发键点击补发出去 (注入事件会被 MouseHook 忽略, 不会再次触发手势)。
+// 用于"没有有效手势/未绑定动作/窗口禁用"时, 让右键(或中键)菜单等正常工作。
+void GestureEngine::reinjectTriggerDownOnly(
+    MouseEventType trigger,
+    bool downWasSuppressed,
+    bool hardwareStillPressed) {
+    if (!downWasSuppressed || trigger == MouseEventType::LeftDown || trigger == MouseEventType::Move) {
+        return;
+    }
+    if (m_suppressReinjectForTesting.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const std::string traceId = m_gestureTraceId;
+    auto injectDown = [trigger, hardwareStillPressed, traceId]() {
+        tools3000::core::TraceId::setCurrent(traceId);
+        INPUT in[2] = {};
+        in[0].type = INPUT_MOUSE;
+        in[0].mi.dwExtraInfo = kSelfReinjectMouseExtraInfo;
+        in[1].type = INPUT_MOUSE;
+        in[1].mi.dwExtraInfo = kSelfReinjectMouseExtraInfo;
+        if (trigger == MouseEventType::RightDown) {
+            in[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+            in[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+        } else if (trigger == MouseEventType::MiddleDown) {
+            in[0].mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN;
+            in[1].mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
+        } else if (trigger == MouseEventType::X1Down) {
+            in[0].mi.dwFlags = MOUSEEVENTF_XDOWN;
+            in[0].mi.mouseData = XBUTTON1;
+            in[1].mi.dwFlags = MOUSEEVENTF_XUP;
+            in[1].mi.mouseData = XBUTTON1;
+        } else if (trigger == MouseEventType::X2Down) {
+            in[0].mi.dwFlags = MOUSEEVENTF_XDOWN;
+            in[0].mi.mouseData = XBUTTON2;
+            in[1].mi.dwFlags = MOUSEEVENTF_XUP;
+            in[1].mi.mouseData = XBUTTON2;
+        } else {
+            return;
+        }
+        // 防孤立 DOWN 自愈：若异步派发执行时物理按键/触控板已抬起，必须原子配对发送 DOWN+UP，
+        // 严禁遗留孤立 DOWN 导致 Windows 内核右键粘滞与精密触控板四指横滑手势失效
+        const int vk = physicalVkForTriggerDown(trigger);
+        const bool asyncStillHeld = (vk != 0) && ((GetAsyncKeyState(vk) & 0x8000) != 0);
+        const bool stillHeld = hardwareStillPressed ||
+                               MouseHook::instance().isHardwareButtonPressed(trigger) ||
+                               asyncStillHeld;
+        if (!stillHeld) {
+            SendInput(2, in, sizeof(INPUT));
+            return;
+        }
+        SendInput(1, &in[0], sizeof(INPUT));
+    };
+    if (!tools3000::core::MainThreadDispatcher::instance().postDeferred(injectDown)) {
+        injectDown();
+    }
+}
+
+void GestureEngine::reinjectTriggerClick(MouseEventType triggerOverride, bool downWasSuppressed) {
+    if (!downWasSuppressed) {
+        return;
+    }
+    if (m_suppressReinjectForTesting.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const MouseEventType trigger = (triggerOverride != MouseEventType::Move)
+        ? triggerOverride
+        : m_activeTriggerDown;
+    if (trigger == MouseEventType::LeftDown || trigger == MouseEventType::Move) {
+        return;
+    }
+    const std::string traceId = m_gestureTraceId;
+    auto inject = [trigger, traceId](bool splitWithHoldDelay) {
+        tools3000::core::TraceId::setCurrent(traceId);
+        INPUT in[2] = {};
+        in[0].type = INPUT_MOUSE;
+        in[0].mi.dwExtraInfo = kSelfReinjectMouseExtraInfo;
+        in[1].type = INPUT_MOUSE;
+        in[1].mi.dwExtraInfo = kSelfReinjectMouseExtraInfo;
+        const char* btnName = "右";
+        if (trigger == MouseEventType::RightDown) {
+            in[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+            in[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+            btnName = "右";
+        } else if (trigger == MouseEventType::MiddleDown) {
+            in[0].mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN;
+            in[1].mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
+            btnName = "中";
+        } else if (trigger == MouseEventType::X1Down) {
+            in[0].mi.dwFlags = MOUSEEVENTF_XDOWN;
+            in[0].mi.mouseData = XBUTTON1;
+            in[1].mi.dwFlags = MOUSEEVENTF_XUP;
+            in[1].mi.mouseData = XBUTTON1;
+            btnName = "侧键1";
+        } else if (trigger == MouseEventType::X2Down) {
+            in[0].mi.dwFlags = MOUSEEVENTF_XDOWN;
+            in[0].mi.mouseData = XBUTTON2;
+            in[1].mi.dwFlags = MOUSEEVENTF_XUP;
+            in[1].mi.mouseData = XBUTTON2;
+            btnName = "侧键2";
+        } else {
+            return;
+        }
+        LOG_TRACE("无手势, 补发{}键点击以还原正常操作", btnName);
+        if (splitWithHoldDelay) {
+            // 两阶段真实按压节奏回放（DOWN -> 10ms -> UP）：
+            // 避免 Windows 11 XAML / WinUI 3 InputSite 忽略 0ms 同帧合并的 SendInput(2, [DOWN, UP])，
+            // 且确保只要 DOWN 发送成功就必然成对补发 UP，严禁遗留孤立按下状态。
+            const UINT sentDown = SendInput(1, &in[0], sizeof(INPUT));
+            if (sentDown != 1) {
+                LOG_ERROR("补发{}键点击失败: sent={}, error={}",
+                          btnName, sentDown, GetLastError());
+                return;
+            }
+            Sleep(kReinjectClickHoldMs);
+            const UINT sentUp = SendInput(1, &in[1], sizeof(INPUT));
+            if (sentUp != 1) {
+                LOG_ERROR("补发{}键点击失败: sent={}, error={}",
+                          btnName, sentUp, GetLastError());
+            }
+            return;
+        }
+        const UINT sent = SendInput(2, in, sizeof(INPUT));
+        if (sent != 2) {
+            LOG_ERROR("补发{}键点击失败: sent={}, error={}",
+                      btnName, sent, GetLastError());
+        }
+    };
+
+    // 优先在后台动作工作线程执行两阶段回放（不阻塞低级鼠标钩子，也不阻塞 UI 主线程消息泵）；
+    // 若动作工作线程尚未启动，则回退至主线程延迟队列执行即时成对回放。
+    if (m_actionWorker.joinable()) {
+        enqueueCustomAction(traceId, [inject]() { inject(true); });
+        return;
+    }
+    if (!tools3000::core::MainThreadDispatcher::instance().postDeferred([inject]() { inject(false); })) {
+        LOG_WARN("主线程延迟队列不可用，立即补发触发键点击");
+        inject(false);
+    }
+}
+
+bool GestureEngine::cancelActiveGesture() {
+    std::lock_guard lock(m_mutex);
+    if (m_state.load(std::memory_order_relaxed) == GestureState::Tracking) {
+        cancelTracking();
+        return true;
+    }
+    MouseHook::instance().resetTriggerState();
+    return false;
+}
+
+void GestureEngine::cancelTracking() {
+    MouseHook::instance().resetTriggerState();
+    const bool overlayWasActivated = m_trailOverlayActivated;
+    m_activeTriggerDown = MouseEventType::Move;
+    m_activeTriggerUp = MouseEventType::Move;
+    m_activeDownWasSuppressed = false;
+    m_observedPhysicalTriggerDown = false;
+    m_enteredHigherIntegrityDuringTracking = false;
+    m_gestureEdgeZone = ScreenEdgeZone::None;
+    m_gestureModifiers = 0;
+    m_recognizer.reset();
+    m_wheelExecutedDuringTracking = false;
+    m_instantExecutedDuringTracking = false;
+    m_pauseCanceledDuringTracking = false;
+    m_speechlessShownDuringTracking = false;
+    m_pauseAnchorPt = {0, 0};
+    m_pauseAnchorTime = {};
+    m_hasMovedBeyondThreshold = false;
+    m_trailOverlayActivated = false;
+    m_pendingTrailPoints.clear();
+    m_gestureConsumed = false;
+    m_activeProfile.reset();
+    m_fallbackProfile.reset();
+    m_lastRecognizedDirections.clear();
+    m_lastLiveCode.clear();
+    m_liveHeldLabel.clear();
+    m_liveHadMatch = false;
+    m_liveMatchTick = 0;
+    m_hasLiveEvalPt = false;
+    m_lastLiveEvalPt = {0, 0};
+    m_cachedLiveEval = {};
+    m_cachedScribbleCanceled = false;
+    m_trackingDpiScale = 1.0;
+    m_compiledShapeReady = false;
+    m_compiledShapePrefix.clear();
+    m_compiledHasBareFallback = false;
+    m_compiledPrimaryShapes.clear();
+    m_compiledBareShapes.clear();
+    m_profileResolvedLocally = false;
+    m_gestureStartWindow = nullptr;
+    m_previousForeground = nullptr;
+    m_contextResolved.store(false, std::memory_order_release);
+    m_contextEpoch.fetch_add(1, std::memory_order_relaxed);
+    if (overlayWasActivated && hasOverlayVisuals()) {
+        GestureTrailOverlay::instance().hide();
+    }
+    m_state = GestureState::Idle;
+    LOG_INFO("手势追踪已取消");
+}
+
+bool GestureEngine::hasExplicitUserProfile(HWND hwnd) const {
+    if (!hwnd) return false;
+    const auto profileName = m_scopeRules.evaluate(hwnd);
+    return profileName.has_value() && !profileName->empty();
+}
+
+std::optional<GestureProfile> GestureEngine::resolveProfile(HWND hwnd) const {
+    auto profileName = m_scopeRules.evaluate(hwnd);
+
+    if (!profileName.has_value()) {
+        // 返回 nullopt 表示手势被禁用
+        return std::nullopt;
+    }
+
+    std::optional<GestureProfile> resolved;
+    bool explicitProfileMatched = false;
+    {
+        std::shared_lock lock(m_profileMutex);
+        const auto fallback = m_profiles.find("default");
+        if (profileName->empty()) {
+            // 空字符串表示使用全局默认
+            if (fallback != m_profiles.end()) {
+                resolved = fallback->second;
+            }
+        } else {
+            auto it = m_profiles.find(*profileName);
+            if (it != m_profiles.end()) {
+                resolved = it->second;
+                explicitProfileMatched = true;
+            } else {
+                // 找不到指定 Profile，fallback 到默认
+                LOG_WARN("指定的 Profile 不存在: {}, 使用默认 Profile", *profileName);
+                if (fallback != m_profiles.end()) {
+                    resolved = fallback->second;
+                }
+            }
+        }
+    }
+
+    // 专业右键/中键密集软件自动避让（CAD / UG / EDA / 3D）：
+    // 仅在未命中用户显式开启对应按键 (Enabled) 的自定义 Profile 时生效，0ms 放行右键与中键（保护视口旋转/平移与命令确认），
+    // 同时保留侧键手势与副屏非冲突窗口手势。
+    if (resolved && hwnd && m_autoBypassProRightClickApps.load(std::memory_order_acquire)) {
+        const std::string exeName = tools3000::core::WinUtils::getProcessNameFromWindow(hwnd);
+        if (isProfessionalRightClickAppProcess(exeName)) {
+            const bool explicitlyEnabledRight =
+                explicitProfileMatched && resolved->getTriggerState("right") == TriggerModeState::Enabled;
+            if (!explicitlyEnabledRight && resolved->getTriggerState("right") != TriggerModeState::Disabled) {
+                resolved->setTriggerState("right", TriggerModeState::Disabled);
+            }
+        }
+        if (isProfessionalMiddleClickAppProcess(exeName)) {
+            const bool explicitlyEnabledMiddle =
+                explicitProfileMatched && resolved->getTriggerState("middle") == TriggerModeState::Enabled;
+            if (!explicitlyEnabledMiddle && resolved->getTriggerState("middle") != TriggerModeState::Disabled) {
+                resolved->setTriggerState("middle", TriggerModeState::Disabled);
+            }
+        }
+    }
+
+    return resolved;
+}
+
+// ── 配置持久化 ───────────────────────────────────────────────────────────────
+
+void GestureEngine::loadFromConfig() {
+    auto& config = tools3000::core::ConfigManager::instance();
+
+    const bool enabled = config.get<bool>("/gesture/enabled", true);
+    m_enabled.store(enabled, std::memory_order_release);
+    m_paused.store(false, std::memory_order_release);
+    tools3000::core::EventBus::instance().publish(tools3000::core::GesturePauseChangedEvent{!enabled});
+    setTriggerButton(config.get<std::string>("/gesture/triggerButton", "right"));
+    setTrailVisible(config.get<bool>("/gesture/trailVisible", true));
+    setTrailFadeEnabled(config.get<bool>("/gesture/trailFadeEnabled", true));
+    setShowActionHint(config.get<bool>("/gesture/showActionHint", true));
+    setAutoBypassFullscreen(config.get<bool>("/gesture/autoBypassFullscreen", true));
+    setLoopVirtualDesktop(config.get<bool>("/gesture/loopVirtualDesktop", true));
+    setAutoBypassProRightClickApps(config.get<bool>("/gesture/autoBypassProRightClickApps", true));
+    setTargetMode(config.get<std::string>("/gesture/targetMode", "underPointer"));
+    int rawTimeoutMs = config.get<int>("/gesture/initialTimeoutMs", 0);
+    if (!config.get<bool>("/gesture/initialTimeoutV2Migrated", false)) {
+        if (rawTimeoutMs == 500) {
+            rawTimeoutMs = 0;
+            config.set<int>("/gesture/initialTimeoutMs", 0);
+        }
+        config.set<bool>("/gesture/initialTimeoutV2Migrated", true);
+    }
+    setInitialTimeoutMs(rawTimeoutMs);
+    setPauseCancelEnabled(config.get<bool>("/gesture/pauseCancelEnabled", true));
+    setPauseCancelMs(config.get<int>("/gesture/pauseCancelMs", kDefaultPauseCancelMs));
+    const int legacyMinSeg = config.get<int>("/gesture/recognizer/minSegmentDistance", 24);
+    const auto minSegJson = config.get<nlohmann::json>("/gesture/minSegmentDistance");
+    const int resolvedMinSeg = minSegJson.is_number_integer()
+        ? minSegJson.get<int>()
+        : legacyMinSeg;
+    setMinSegmentDistance(resolvedMinSeg);
+    setShapeMatchThreshold(config.get<int>("/gesture/shapeMatchThreshold", 75));
+
+    // 加载 Profile
+    std::unordered_map<std::string, GestureProfile> loadedProfiles;
+    loadedProfiles.emplace("default", GestureProfile::createDefaultGlobal());
+    loadedProfiles.emplace("browser", GestureProfile::createBrowserProfile());
+    loadedProfiles.emplace("special_desktop", GestureProfile::createDesktopProfile());
+    loadedProfiles.emplace("special_taskbar", GestureProfile::createTaskbarProfile());
+    auto profilesJson = config.get<nlohmann::json>("/gesture/profiles");
+    const bool hadSavedProfiles = profilesJson.is_array();
+    if (hadSavedProfiles) {
+        for (const auto& pj : profilesJson) {
+            auto profile = GestureProfile::fromJson(pj);
+            if (!profile.name().empty()) {
+                loadedProfiles.insert_or_assign(profile.name(), std::move(profile));
+            }
+        }
+    }
+    if (!config.get<bool>("/gesture/edgeBrightnessPresetV1Migrated", false)) {
+        bool injected = false;
+        if (auto itDef = loadedProfiles.find("default"); itDef != loadedProfiles.end()) {
+            const GestureProfile freshDefault = GestureProfile::createDefaultGlobal();
+            for (const char* code : {"LeftEdge+WheelUp", "LeftEdge+WheelDown"}) {
+                if (!itDef->second.hasGesture(code)) {
+                    if (auto preset = freshDefault.findMapping(code)) {
+                        preset->enabled = false;
+                        itDef->second.addMapping(*preset);
+                        injected = true;
+                    }
+                }
+            }
+        }
+        config.set<bool>("/gesture/edgeBrightnessPresetV1Migrated", true);
+        if (injected && hadSavedProfiles) {
+            nlohmann::json updatedProfiles = nlohmann::json::array();
+            for (const auto& [_, prof] : loadedProfiles) {
+                updatedProfiles.push_back(prof.toJson());
+            }
+            config.set<nlohmann::json>("/gesture/profiles", updatedProfiles);
+        }
+    }
+    // 一次性无损补入右边缘当前应用音量预置（默认关闭，尊重老用户已有自定义且删除后绝不复活）
+    if (!config.get<bool>("/gesture/edgeAppVolumePresetV1Migrated", false)) {
+        bool injectedAppVol = false;
+        if (auto itDef = loadedProfiles.find("default"); itDef != loadedProfiles.end()) {
+            const GestureProfile freshDefault = GestureProfile::createDefaultGlobal();
+            for (const char* code : {"RightEdge+WheelUp", "RightEdge+WheelDown", "RightEdge+L"}) {
+                if (!itDef->second.hasGesture(code)) {
+                    if (auto preset = freshDefault.findMapping(code)) {
+                        preset->enabled = false;
+                        itDef->second.addMapping(*preset);
+                        injectedAppVol = true;
+                    }
+                }
+            }
+        }
+        config.set<bool>("/gesture/edgeAppVolumePresetV1Migrated", true);
+        if (injectedAppVol && hadSavedProfiles) {
+            nlohmann::json updatedProfiles = nlohmann::json::array();
+            for (const auto& [_, prof] : loadedProfiles) {
+                updatedProfiles.push_back(prof.toJson());
+            }
+            config.set<nlohmann::json>("/gesture/profiles", updatedProfiles);
+        }
+    }
+    // 一次性平滑迁移：老版本默认未对 special_taskbar 禁用右键触发，导致 Win10/11 任务栏程序控制菜单无法右键弹出；
+    // 仅在 special_taskbar 未显式设为 Enabled 时自动设为 Disabled，100% 尊重用户后续在设置页的手动启用。
+    if (!config.get<bool>("/gesture/taskbarRightClickPassthroughV1Migrated", false)) {
+        bool migratedTaskbar = false;
+        if (auto itTaskbar = loadedProfiles.find("special_taskbar"); itTaskbar != loadedProfiles.end()) {
+            if (itTaskbar->second.getTriggerState("right") == TriggerModeState::Default) {
+                itTaskbar->second.setTriggerState("right", TriggerModeState::Disabled);
+                migratedTaskbar = true;
+            }
+        }
+        config.set<bool>("/gesture/taskbarRightClickPassthroughV1Migrated", true);
+        if (migratedTaskbar && hadSavedProfiles) {
+            nlohmann::json updatedProfiles = nlohmann::json::array();
+            for (const auto& [_, prof] : loadedProfiles) {
+                updatedProfiles.push_back(prof.toJson());
+            }
+            config.set<nlohmann::json>("/gesture/profiles", updatedProfiles);
+        }
+    }
+    // 一次性无损补入默认划词翻译手势 (L-R-D 象形 T -> BuiltinCommand::QuickTranslate)：
+    // 仅在老用户默认全局 Profile 尚未占用 "L-R-D" 时注入，100% 尊重已有自定义映射。
+    if (!config.get<bool>("/gesture/quickTranslateDefaultV1Migrated", false)) {
+        bool injectedTranslate = false;
+        if (auto itDef = loadedProfiles.find("default"); itDef != loadedProfiles.end()) {
+            if (!itDef->second.hasGesture("L-R-D")) {
+                const GestureProfile freshDefault = GestureProfile::createDefaultGlobal();
+                if (auto preset = freshDefault.findMapping("L-R-D")) {
+                    itDef->second.addMapping(*preset);
+                    injectedTranslate = true;
+                }
+            }
+        }
+        config.set<bool>("/gesture/quickTranslateDefaultV1Migrated", true);
+        if (injectedTranslate && hadSavedProfiles) {
+            nlohmann::json updatedProfiles = nlohmann::json::array();
+            for (const auto& [_, prof] : loadedProfiles) {
+                updatedProfiles.push_back(prof.toJson());
+            }
+            config.set<nlohmann::json>("/gesture/profiles", updatedProfiles);
+        }
+    }
+    const auto loadedCount = loadedProfiles.size();
+    {
+        std::unique_lock lock(m_profileMutex);
+        m_profiles = std::move(loadedProfiles);
+    }
+    syncTriggerMask();
+    LOG_INFO("从配置加载手势配置集, 数量={}", loadedCount);
+
+    // 加载作用域规则
+    auto rulesJson = config.get<nlohmann::json>("/gesture/scopeRules");
+    m_scopeRules.loadFromJson(rulesJson);
+
+    // 加载识别器参数（以 /gesture/minSegmentDistance 为唯一权威源，禁止遗留键反向覆盖）
+    RecognizerConfig recognizerConfig;
+    recognizerConfig.minSegmentDistance = m_minSegmentDistance.load(std::memory_order_acquire);
+    recognizerConfig.samplingInterval = config.get<int>("/gesture/recognizer/samplingInterval", 2);
+    recognizerConfig.angleToleranceDeg = config.get<double>("/gesture/recognizer/angleTolerance", 22.5);
+    recognizerConfig.maxDirections = config.get<int>("/gesture/recognizer/maxDirections", 10);
+    recognizerConfig.enableScribbleCancel = config.get<bool>("/gesture/enableScribbleCancel", true);
+    setRecognizerConfig(recognizerConfig);
+    refreshForegroundBypass();
+}
+
+bool GestureEngine::saveToConfig() {
+    auto& config = tools3000::core::ConfigManager::instance();
+    const auto recCfg = recognizerConfig();
+
+    // 保存 Profile
+    auto profiles = getProfiles();
+    nlohmann::json profilesJson = nlohmann::json::array();
+    for (const auto& profile : profiles) profilesJson.push_back(profile.toJson());
+    const bool saved = config.mergePatch({
+        {"gesture", {
+            {"profiles", profilesJson},
+            {"scopeRules", m_scopeRules.toJson()},
+            {"paused", false},
+            {"enabled", m_enabled.load(std::memory_order_acquire)},
+            {"triggerButton", triggerButton()},
+            {"trailVisible", m_trailVisible.load()},
+            {"trailFadeEnabled", m_trailFadeEnabled.load()},
+            {"showActionHint", m_showActionHint.load()},
+            {"autoBypassFullscreen", m_autoBypassFullscreen.load()},
+            {"loopVirtualDesktop", m_loopVirtualDesktop.load(std::memory_order_acquire)},
+            {"autoBypassProRightClickApps", m_autoBypassProRightClickApps.load()},
+            {"enableScribbleCancel", recCfg.enableScribbleCancel},
+            {"targetMode", targetMode()},
+            {"initialTimeoutMs", m_initialTimeoutMs.load()},
+            {"pauseCancelEnabled", m_pauseCancelEnabled.load()},
+            {"pauseCancelMs", m_pauseCancelMs.load()},
+            {"minSegmentDistance", m_minSegmentDistance.load()},
+            {"shapeMatchThreshold", m_shapeMatchThreshold.load()}
+        }}
+    }, "/gesture");
+
+    refreshForegroundBypass();
+    if (saved) LOG_INFO("手势配置已保存");
+    else LOG_ERROR("手势配置持久化失败");
+    return saved;
+}
+
+uint32_t GestureEngine::computeTriggerMask() const {
+    std::shared_lock lock(m_profileMutex);
+
+    // 单一事实源：仅读取持久化的顶层主触发键意图 m_configuredTriggerMode，
+    // 绝不读取被 syncTriggerMask() 动态升格后的 MouseHook::triggerMode()，彻底消除“只升不降”棘轮死锁。
+    const auto mode = m_configuredTriggerMode.load(std::memory_order_acquire);
+
+    auto itDefault = m_profiles.find("default");
+    const GestureProfile* defaultProf = (itDefault != m_profiles.end()) ? &itDefault->second : nullptr;
+
+    auto hasEnabledMappingForButton = [&](const std::string& triggerKey,
+                                          std::string_view tokenUpper) -> bool {
+        for (const auto& [name, prof] : m_profiles) {
+            if (prof.getTriggerState(triggerKey) == TriggerModeState::Disabled) {
+                continue;
+            }
+            for (const auto& m : prof.getMappings()) {
+                if (!m.enabled) continue;
+                const std::string upper = toUpperAscii(m.gestureCode);
+                const bool hasEdgePrefix =
+                    upper.rfind("TOPEDGE+", 0) == 0 ||
+                    upper.rfind("BOTTOMEDGE+", 0) == 0 ||
+                    upper.rfind("LEFTEDGE+", 0) == 0 ||
+                    upper.rfind("RIGHTEDGE+", 0) == 0;
+                // 屏幕边缘规则（含边缘中键单击、边缘中键滑动与边缘滚轮）统一由各自边缘开关管控，
+                // 绝不允许反向开启全局 GestureTriggerMask::Middle / X1 / X2 污染桌面中央原生按键。
+                if (hasEdgePrefix) {
+                    continue;
+                }
+                if (upper.rfind(tokenUpper, 0) == 0 ||
+                    upper.find(std::string("+") + std::string(tokenUpper)) != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    auto isTriggerEnabled = [&](const std::string& key, bool defaultVal) -> bool {
+        // 1. 如果任何配置集显式启用了该触发方式，底层钩子必须放行该按键/边缘
+        for (const auto& [name, prof] : m_profiles) {
+            if (prof.getTriggerState(key) == TriggerModeState::Enabled) {
+                return true;
+            }
+        }
+        // 2. 如果默认配置集显式禁用了该触发方式，则禁用
+        if (defaultProf && defaultProf->getTriggerState(key) == TriggerModeState::Disabled) {
+            return false;
+        }
+        // 3. 否则根据默认值判定
+        return defaultVal;
+    };
+
+    uint32_t mask = GestureTriggerMask::None;
+
+    // 仅当顶层配置显式指定为单键非右键模式时才默认关闭右键；
+    // 中键 / X1 / X2 不再因历史配置中的 "all"/"both" 被无差别拉入拦截，仅在显式启用、单键主模式或存在有效前缀映射时开启。
+    const bool defaultRight =
+        (mode != TriggerMode::MiddleOnly && mode != TriggerMode::X1Only && mode != TriggerMode::X2Only);
+    const bool defaultMiddle =
+        (mode == TriggerMode::MiddleOnly) ||
+        hasEnabledMappingForButton("middle", "MIDDLE+");
+    const bool defaultX1 =
+        (mode == TriggerMode::X1Only) ||
+        hasEnabledMappingForButton("xbutton1", "X1+");
+    const bool defaultX2 =
+        (mode == TriggerMode::X2Only) ||
+        hasEnabledMappingForButton("xbutton2", "X2+");
+    const bool defaultLeft = false;
+
+    if (isTriggerEnabled("right", defaultRight))        mask |= GestureTriggerMask::Right;
+    if (isTriggerEnabled("middle", defaultMiddle))      mask |= GestureTriggerMask::Middle;
+    if (isTriggerEnabled("xbutton1", defaultX1))        mask |= GestureTriggerMask::X1;
+    if (isTriggerEnabled("xbutton2", defaultX2))        mask |= GestureTriggerMask::X2;
+    if (isTriggerEnabled("left", defaultLeft))          mask |= GestureTriggerMask::Left;
+
+    if (isTriggerEnabled("edge_top_slide", false))      mask |= GestureTriggerMask::EdgeTopSlide;
+    if (isTriggerEnabled("edge_bottom_slide", false))   mask |= GestureTriggerMask::EdgeBottomSlide;
+    if (isTriggerEnabled("edge_left_slide", false))     mask |= GestureTriggerMask::EdgeLeftSlide;
+    if (isTriggerEnabled("edge_right_slide", false))    mask |= GestureTriggerMask::EdgeRightSlide;
+
+    if (isTriggerEnabled("edge_top_wheel", false))      mask |= GestureTriggerMask::EdgeTopWheel;
+    if (isTriggerEnabled("edge_bottom_wheel", false))   mask |= GestureTriggerMask::EdgeBottomWheel;
+    if (isTriggerEnabled("edge_left_wheel", false))     mask |= GestureTriggerMask::EdgeLeftWheel;
+    if (isTriggerEnabled("edge_right_wheel", false))    mask |= GestureTriggerMask::EdgeRightWheel;
+
+    if (isTriggerEnabled("edge_top_middle_click", false))    mask |= GestureTriggerMask::EdgeTopMiddleClick;
+    if (isTriggerEnabled("edge_bottom_middle_click", false)) mask |= GestureTriggerMask::EdgeBottomMiddleClick;
+    if (isTriggerEnabled("edge_left_middle_click", false))   mask |= GestureTriggerMask::EdgeLeftMiddleClick;
+    if (isTriggerEnabled("edge_right_middle_click", false))  mask |= GestureTriggerMask::EdgeRightMiddleClick;
+
+    if (isTriggerEnabled("edge_top_right", false))      mask |= GestureTriggerMask::EdgeTopRight;
+    if (isTriggerEnabled("edge_top_middle", false))     mask |= GestureTriggerMask::EdgeTopMiddle;
+    if (isTriggerEnabled("edge_top_left", false))       mask |= GestureTriggerMask::EdgeTopLeft;
+
+    return mask;
+}
+
+void GestureEngine::syncTaskbarBypass() {
+    bool bypassAll = false;
+    // 1. ScopeRules 中针对任务栏 (Shell_TrayWnd / explorer.exe) 的显式禁用规则
+    const auto evaluated = m_scopeRules.evaluateWindow(nullptr, L"explorer.exe", L"Shell_TrayWnd", false, true);
+    if (!evaluated.has_value()) {
+        bypassAll = true;
+    }
+
+    // 2. 兼容旧版 /gesture/exceptions 黑名单
+    if (!bypassAll) {
+        auto exceptions = tools3000::core::ConfigManager::instance().get<nlohmann::json>(
+            "/gesture/exceptions", nlohmann::json::array());
+        if (exceptions.is_array()) {
+            for (const auto& rule : exceptions) {
+                if (!rule.is_object()) continue;
+                const std::string ruleType = rule.value("type", "");
+                const std::string ruleValue = rule.value("value", "");
+                if (ruleType == "process" &&
+                    tools3000::core::WinUtils::toLower(ruleValue) == "explorer.exe") {
+                    bypassAll = true;
+                    break;
+                }
+                if (ruleType == "class" &&
+                    (ruleValue == "Shell_TrayWnd" || ruleValue == "Shell_SecondaryTrayWnd")) {
+                    bypassAll = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    bool bypassRight = bypassAll;
+    bool bypassMiddle = bypassAll;
+    if (!bypassAll) {
+        std::shared_lock lock(m_profileMutex);
+        const auto itDef = m_profiles.find("default");
+        const GestureProfile* defaultProf = (itDef != m_profiles.end()) ? &itDef->second : nullptr;
+
+        const std::string targetProfileName = evaluated->empty() ? std::string("special_taskbar") : *evaluated;
+        const auto itTaskbar = m_profiles.find(targetProfileName);
+        const GestureProfile* taskbarProf = (itTaskbar != m_profiles.end()) ? &itTaskbar->second : nullptr;
+
+        auto isTaskbarTriggerDisabled = [&](const std::string& key, bool missingProfileDisables) -> bool {
+            if (!taskbarProf) {
+                return missingProfileDisables;
+            }
+            const TriggerModeState state = taskbarProf->getTriggerState(key);
+            if (state == TriggerModeState::Disabled) return true;
+            if (state == TriggerModeState::Enabled) return false;
+            return defaultProf && defaultProf->getTriggerState(key) == TriggerModeState::Disabled;
+        };
+
+        bypassRight = isTaskbarTriggerDisabled("right", true);
+        bypassMiddle = isTaskbarTriggerDisabled("middle", false);
+    }
+
+    MouseHook::instance().setTaskbarBypassState(bypassRight, bypassMiddle, bypassAll);
+    const uint8_t encodedState = static_cast<uint8_t>(
+        (bypassRight ? 1u : 0u) |
+        (bypassMiddle ? 2u : 0u) |
+        (bypassAll ? 4u : 0u));
+    const uint8_t prevState = m_lastTaskbarBypassState.exchange(encodedState, std::memory_order_acq_rel);
+    if (prevState != encodedState) {
+        LOG_DEBUG("Taskbar gesture bypass synced: right={}, middle={}, all={}",
+                  bypassRight, bypassMiddle, bypassAll);
+    }
+}
+
+void GestureEngine::syncTriggerMask() {
+    const uint32_t mask = computeTriggerMask();
+    auto& hook = MouseHook::instance();
+
+    // 单一事实源双向校准：按有效触发掩码同步底层 MouseHook 的 TriggerMode（可升也可降），
+    // 绝不反写污染 m_configuredTriggerMode，确保删除所有中键手势或禁用后底层钩子立即回收拦截权。
+    const auto curMode = hook.triggerMode();
+    const bool needRight = (mask & GestureTriggerMask::Right) != 0;
+    const bool needMiddle = (mask & GestureTriggerMask::Middle) != 0;
+    const bool needX1 = (mask & GestureTriggerMask::X1) != 0;
+    const bool needX2 = (mask & GestureTriggerMask::X2) != 0;
+    const bool needEdge = (mask & GestureTriggerMask::AnyEdge) != 0;
+
+    const int activeBtnCount =
+        (needRight ? 1 : 0) + (needMiddle ? 1 : 0) + (needX1 ? 1 : 0) + (needX2 ? 1 : 0);
+    TriggerMode reconciled = m_configuredTriggerMode.load(std::memory_order_acquire);
+    if (activeBtnCount == 1 && !needEdge) {
+        if (needRight) reconciled = TriggerMode::RightOnly;
+        else if (needMiddle) reconciled = TriggerMode::MiddleOnly;
+        else if (needX1) reconciled = TriggerMode::X1Only;
+        else if (needX2) reconciled = TriggerMode::X2Only;
+    } else if (activeBtnCount > 1 || (needEdge && (needMiddle || needX1 || needX2))) {
+        reconciled = TriggerMode::All;
+    } else if (activeBtnCount == 1 && needEdge) {
+        if (needRight) reconciled = TriggerMode::RightOnly;
+        else reconciled = TriggerMode::All;
+    }
+
+    if (curMode != reconciled) {
+        hook.setTriggerMode(reconciled);
+        LOG_INFO("手势触发模式已按触发掩码自动同步: mode={}, mask=0x{:08X}",
+                 static_cast<int>(reconciled), mask);
+    }
+
+    hook.setActiveTriggerMask(mask);
+    syncTaskbarBypass();
+    LOG_INFO("手势触发掩码已同步: 0x{:08X}", mask);
+}
+
+GestureEngine::QuickDisableAppResult GestureEngine::applyProcessDisableRule(
+    std::vector<ScopeRule>& rules,
+    std::string_view rawProcessName) {
+    QuickDisableAppResult res;
+    std::string proc(rawProcessName);
+    while (!proc.empty() && std::isspace(static_cast<unsigned char>(proc.front()))) proc.erase(proc.begin());
+    while (!proc.empty() && std::isspace(static_cast<unsigned char>(proc.back()))) proc.pop_back();
+    if (proc.empty()) {
+        res.status = QuickDisableAppResult::Status::UnknownProcess;
+        return res;
+    }
+
+    auto toLowerAscii = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (unsigned char c : s) {
+            out.push_back(static_cast<char>(std::tolower(c)));
+        }
+        return out;
+    };
+
+    const std::string procLower = toLowerAscii(proc);
+    // 防误锁 Tools3000 自身进程
+    if (procLower == "tools3000.exe" || procLower == "tools3000_windowkit.exe" ||
+        procLower == "tools3000_viewer.exe" || procLower == "tools3000_service.exe") {
+        res.status = QuickDisableAppResult::Status::ProtectedWindow;
+        res.processName = proc;
+        return res;
+    }
+
+    std::string displayName = proc;
+    if (displayName.size() > 4 &&
+        toLowerAscii(std::string_view(displayName).substr(displayName.size() - 4)) == ".exe") {
+        displayName.resize(displayName.size() - 4);
+    }
+    res.processName = proc;
+    res.displayName = displayName.empty() ? proc : displayName;
+
+    for (auto& existing : rules) {
+        if (!existing.windowClass.empty() || existing.windowHandle != nullptr) {
+            continue;
+        }
+        if (existing.matchMode != MatchMode::Exact) {
+            continue;
+        }
+        if (toLowerAscii(existing.processName) == procLower) {
+            if (existing.enabled && existing.effect == RuleEffect::Disable) {
+                res.status = QuickDisableAppResult::Status::AlreadyDisabled;
+                return res;
+            }
+            existing.enabled = true;
+            existing.effect = RuleEffect::Disable;
+            existing.profileName.clear();
+            if (existing.name.empty()) {
+                existing.name = res.displayName;
+            }
+            res.status = QuickDisableAppResult::Status::Updated;
+            return res;
+        }
+    }
+
+    ScopeRule rule;
+    rule.id = "rule_quick_disable_" + std::to_string(GetTickCount64());
+    rule.name = res.displayName;
+    rule.enabled = true;
+    rule.processName = proc;
+    rule.windowClass.clear();
+    rule.matchMode = MatchMode::Exact;
+    rule.effect = RuleEffect::Disable;
+    rule.profileName.clear();
+    rules.push_back(std::move(rule));
+    res.status = QuickDisableAppResult::Status::Added;
+    return res;
+}
+
+GestureEngine::QuickDisableAppResult GestureEngine::disableGesturesForWindowApp(HWND targetWindow) {
+    QuickDisableAppResult res;
+    HWND root = (targetWindow && IsWindow(targetWindow))
+        ? GetAncestor(targetWindow, GA_ROOT)
+        : nullptr;
+    if (!root || !IsWindow(root)) {
+        HWND fg = GetForegroundWindow();
+        root = (fg && IsWindow(fg)) ? GetAncestor(fg, GA_ROOT) : nullptr;
+    }
+    if (!root || !IsWindow(root)) {
+        res.status = QuickDisableAppResult::Status::UnknownProcess;
+        return res;
+    }
+    if (tools3000::core::isProtectedSystemShellWindow(root)) {
+        res.status = QuickDisableAppResult::Status::ProtectedWindow;
+        return res;
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(root, &pid);
+    if (pid == GetCurrentProcessId()) {
+        res.status = QuickDisableAppResult::Status::ProtectedWindow;
+        return res;
+    }
+
+    const auto winInfo = m_scopeRules.getWindowInfo(root);
+    const std::string procUtf8 = tools3000::core::WinUtils::wstringToUtf8(winInfo.processName);
+    if (procUtf8.empty()) {
+        res.status = QuickDisableAppResult::Status::UnknownProcess;
+        return res;
+    }
+
+    const auto previousRules = m_scopeRules.getRules();
+    std::vector<ScopeRule> nextRules = previousRules;
+    res = applyProcessDisableRule(nextRules, procUtf8);
+    if (res.status != QuickDisableAppResult::Status::Added &&
+        res.status != QuickDisableAppResult::Status::Updated) {
+        return res;
+    }
+
+    m_scopeRules.clearRules();
+    m_scopeRules.addRules(nextRules);
+    if (!saveToConfig()) {
+        m_scopeRules.clearRules();
+        m_scopeRules.addRules(previousRules);
+        refreshForegroundBypass();
+        res.status = QuickDisableAppResult::Status::PersistFailed;
+        return res;
+    }
+
+    refreshForegroundBypass(root);
+    LOG_INFO("[Gesture] Quick-disabled gestures for app: process='{}', status={}",
+             res.processName, static_cast<int>(res.status));
+    return res;
+}
+
+}  // namespace tools3000::gesture

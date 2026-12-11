@@ -1,0 +1,1751 @@
+#include "capture/CaptureOverlay.h"
+#include "capture/PinBorderChromeWindow.h"
+#include "core/i18n/UiI18n.h"
+#include "capture/AudioCapture.h"
+#include "capture/CaptureBackend.h"
+#include "capture/CursorOverlay.h"
+#include "capture/MarkupBaseHelper.h"
+#include "core/logger/Logger.h"
+#include "core/utils/WinUtils.h"
+#include "core/events/EventBus.h"
+#include "capture/CaptureHistory.h"
+#include "capture/CaptureRegionHistory.h"
+#include "capture/ShortcutHintOverlay.h"
+#include "capture/ScrollCapture.h"
+#include "capture/ScrollCaptureEditorOverlay.h"
+#include "capture/ScreenRecorder.h"
+#include "capture/WgcWindowCaptureBackend.h"
+#include "capture/CaptureToolbarAccessibility.h"
+#include "capture/CaptureMarkupPreferences.h"
+#include "capture/MarkupInpaintPipeline.h"
+#include "core/stats/PerformanceMonitor.h"
+#include "core/utils/DpiUtils.h"
+#include "core/accessibility/OverlayAnnouncement.h"
+#include "core/accessibility/OverlayUiaProvider.h"
+#include "core/config/ConfigManager.h"
+#include "core/ipc/MessageBridge.h"
+#include "core/hotkey/HotkeyManager.h"
+#include "core/hotkey/KeyboardHook.h"
+#include "core/utils/ThemeUtils.h"
+
+#include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <format>
+
+namespace {
+
+float dpiScaleAt(POINT screenPoint) {
+    return tools3000::core::dpi::scaleAtPoint(screenPoint);
+}
+
+double elapsedMilliseconds(std::chrono::steady_clock::time_point started) {
+    return std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - started).count();
+}
+
+constexpr UINT_PTR kTimerLongCanvasAutoScrollId = 0x5CE1;
+
+}  // namespace
+
+namespace tools3000::capture {
+
+namespace {
+constexpr UINT WM_ACCESSIBILITY_INVOKE_TOOLBAR = WM_APP + 74;
+constexpr UINT WM_INPAINT_REFINE_READY = WM_APP + 75;
+
+std::vector<tools3000::core::accessibility::OverlayUiaAction>
+toolbarUiaActions(HWND hwnd, const CaptureState& state) {
+    RECT window{};
+    GetWindowRect(hwnd, &window);
+    const bool zh = tools3000::core::isUiLanguageChinese();
+    std::vector<tools3000::core::accessibility::OverlayUiaAction> actions;
+    actions.reserve(state.toolbarButtons.size());
+    for (std::size_t index = 0; index < state.toolbarButtons.size(); ++index) {
+        const auto& button = state.toolbarButtons[index];
+        const auto name = toolbarButtonAccessibleName(button, zh);
+        const auto shortcut = toolbarButtonKeyboardShortcut(button);
+        actions.push_back({
+            L"Tools3000.CaptureToolbar." + std::to_wstring(index), name,
+            (tools3000::core::trWCstrFor(zh, L"截图工具栏：", L"Capture Toolbar: ")) + name, shortcut, {
+                window.left + static_cast<LONG>(button.rect.left),
+                window.top + static_cast<LONG>(button.rect.top),
+                window.left + static_cast<LONG>(button.rect.right),
+                window.top + static_cast<LONG>(button.rect.bottom)},
+            isToolbarButtonEnabled(button, state), isToolbarButtonSelected(button, state),
+            tools3000::core::accessibility::OverlayUiaActionRole::Button,
+            WM_ACCESSIBILITY_INVOKE_TOOLBAR, static_cast<WPARAM>(index)});
+    }
+    return actions;
+}
+}  // namespace
+
+CaptureOverlay& CaptureOverlay::instance() {
+    static CaptureOverlay inst;
+    return inst;
+}
+
+void CaptureOverlay::setOverlayInputIsolation(bool active) {
+    tools3000::core::KeyboardHook::instance().setCaptureOverlayVisible(active);
+    if (m_inputIsolationActive == active) {
+        return;
+    }
+    m_inputIsolationActive = active;
+    tools3000::core::HotkeyManager::instance().setCaptureModalSuspended(active);
+}
+
+bool CaptureOverlay::initialize(HINSTANCE hInstance) {
+    m_hInstance = hInstance;
+    ShortcutHintOverlay::instance().setOwnerActiveChecker([](ShortcutHintContext context) -> bool {
+        switch (context) {
+            case ShortcutHintContext::CaptureSelecting:
+            case ShortcutHintContext::CaptureDragging:
+            case ShortcutHintContext::CaptureSelected:
+            case ShortcutHintContext::CaptureMarking:
+            case ShortcutHintContext::CaptureMarkingNumber:
+            case ShortcutHintContext::CaptureEditingText:
+            case ShortcutHintContext::RecordSelecting:
+                return CaptureOverlay::instance().state() != OverlayState::Idle &&
+                       CaptureOverlay::instance().isOverlayVisible();
+            case ShortcutHintContext::ScrollCapture:
+                return ScrollCapture::instance().isRunning();
+            case ShortcutHintContext::Recording:
+            case ShortcutHintContext::RecordingPaused:
+                return ScreenRecorder::instance().state() != RecordState::Idle;
+            default:
+                return false;
+        }
+    });
+    ScrollCaptureEditorOverlay::instance().setBackendCallbacks(
+        [](const cv::Mat& img, int frames, ScrollCaptureEditorOverlay::FinishCallback cb) {
+            return CaptureOverlay::instance().startEditLongImage(img, frames, std::move(cb));
+        },
+        []() {
+            auto& ov = CaptureOverlay::instance();
+            if (ov.isLongImageEditing()) ov.cancel();
+        },
+        []() {
+            const auto& ov = CaptureOverlay::instance();
+            return ov.isLongImageEditing() && ov.isOverlayVisible();
+        }
+    );
+    // 覆盖层是整个虚拟桌面大小。启动时创建一个隐藏的 layered D2D 窗口，
+    // 在部分显卡/驱动上即使不可见也会持续触发表面合成，占满一个 CPU 核。
+    // 这里只保存模块句柄，真正截图时再创建，用完立即释放。
+    return m_hInstance != nullptr;
+}
+
+void CaptureOverlay::shutdown() {
+    if (m_overlayAlive) {
+        m_overlayAlive->store(false, std::memory_order_release);
+    }
+    m_state.markup.setAsyncRefineCallback(nullptr);
+    InpaintAsyncRefiner::instance().invalidateSessionAndClearCache();
+    ScrollCaptureEditorOverlay::instance().setBackendCallbacks(nullptr, nullptr, nullptr);
+    ShortcutHintOverlay::instance().setOwnerActiveChecker(nullptr);
+    ShortcutHintOverlay::instance().hide();
+    const bool wasActive = m_state.state.load() != OverlayState::Idle;
+    m_state.state = OverlayState::Idle;
+    m_state.longCanvas.reset();
+    m_editPinnedCallback = nullptr;
+    m_editPinnedMarkupCallback = nullptr;
+    m_editPinnedOriginalCleanBase.release();
+    m_editPinnedInitialRect = {};
+    m_editLongImageCallback = nullptr;
+    if (wasActive || m_hwnd || m_inputIsolationActive) {
+        setOverlayInputIsolation(false);
+    }
+    ReleaseCapture();
+    if (m_hwnd) {
+        m_renderer.releaseWindowResources();
+        DestroyWindow(m_hwnd);
+        m_hwnd = nullptr;
+    }
+    releaseFrozenSurface();
+    m_renderer.shutdown();
+    if (wasActive && m_closedCallback) m_closedCallback();
+}
+
+bool CaptureOverlay::createOverlayWindow(HINSTANCE hInstance, const RECT* customBounds) {
+    WNDCLASSEXW wc = {sizeof(wc)};
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+    wc.lpfnWndProc = staticWndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"Tools3000_CaptureOverlay";
+    RegisterClassExW(&wc);
+
+    const int initX = customBounds ? customBounds->left : 0;
+    const int initY = customBounds ? customBounds->top : 0;
+    const int initW = customBounds
+        ? std::max<int>(320, customBounds->right - customBounds->left)
+        : GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int initH = customBounds
+        ? std::max<int>(240, customBounds->bottom - customBounds->top)
+        : GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+    m_hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+        wc.lpszClassName, nullptr,
+        WS_POPUP,
+        initX, initY, initW, initH,
+        nullptr, nullptr, hInstance, this
+    );
+
+    if (!m_hwnd) {
+        LOG_ERROR("截图覆盖层窗口创建失败");
+        return false;
+    }
+
+    // 显式注入 NonRudeHWND 属性，防止全屏截图覆盖层调用 SetForegroundWindow 时被 explorer.exe (CRudeAppManager)
+    // 误判为全屏独占应用而将系统任务栏 (Shell_TrayWnd) 压入 Z 序底层
+    SetPropW(m_hwnd, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
+
+    // 默认全透明，事件穿透（直到开始截图）
+    SetLayeredWindowAttributes(m_hwnd, 0, 0, LWA_ALPHA);
+
+    if (!m_renderer.initialize(m_hwnd, m_state)) {
+        LOG_ERROR("截图覆盖层 Direct2D 初始化失败");
+        DestroyWindow(m_hwnd);
+        m_hwnd = nullptr;
+        return false;
+    }
+
+    m_input.initialize(m_hwnd, m_state, m_renderer,
+        [this](){ this->realCancel(); },
+        [this](CaptureCompletion completion){ this->confirmSelection(std::move(completion)); }
+    );
+    // 窗口级默认卸载 IME（零全局输入法污染），仅在点击文字工具编辑时动态恢复
+    m_input.syncImeState(m_hwnd, true);
+
+    // 注册智能消除后台 AI 精修完成唤醒回调（跨线程 PostMessageW 安全刷新缓存并重绘，0 阻塞）
+    if (m_overlayAlive) {
+        m_overlayAlive->store(true, std::memory_order_release);
+    }
+    HWND overlayHwnd = m_hwnd;
+    auto aliveToken = m_overlayAlive;
+    m_state.markup.setAsyncRefineCallback([overlayHwnd, aliveToken]() {
+        if (aliveToken && aliveToken->load(std::memory_order_acquire) &&
+            overlayHwnd && IsWindow(overlayHwnd)) {
+            PostMessageW(overlayHwnd, WM_INPAINT_REFINE_READY, 0, 0);
+        }
+    });
+
+    return true;
+}
+
+void CaptureOverlay::resetTransientOverlayState() {
+    m_state.dragging = false;
+    m_state.dragSpacePanActive = false;
+    m_state.aspectRatio = AspectRatioPreset::Free;
+    m_state.isMarking = false;
+    m_state.isDrawingMultiPointLine = false;
+    m_state.multiPointDocVertices.clear();
+    m_state.markupBaseReady = false;
+    m_state.markupBaseRect = {0, 0, 0, 0};
+    m_state.activeElement = nullptr;
+    m_state.dragHandle = HitArea::None;
+    m_state.isManipulating = false;
+    m_state.hasManipulateStartElement = false;
+    m_state.isAdjustingSelection = false;
+    m_state.hasSelAdjustStart = false;
+    m_state.isAdjustingCornerRadius = false;
+    m_state.detectedWindow = {0, 0, 0, 0};
+    m_state.detectedWindowCornerRadius = 0.0f;
+    m_state.detectedWindowHierarchy.clear();
+    m_state.detectedWindowHierarchyDescriptions.clear();
+    m_state.detectedWindowHierarchyIndex = 0;
+    m_state.animDetectedWindowRect = {0, 0, 0, 0};
+    m_state.targetDetectedWindowRect = {0, 0, 0, 0};
+    m_state.animVelocity = {0, 0, 0, 0};
+    m_state.isHierarchyAnimating = false;
+    m_state.hierarchyAnimFastExpansion = false;
+    m_state.hierarchyBadgeFadeOutUntil = 0;
+    m_state.hierarchyBadgeText.clear();
+    m_state.toolbarButtons.clear();
+    m_state.secondaryToolbarButtons.clear();
+    m_state.selectionSideButtons.clear();
+    m_state.submenuButtons.clear();
+    m_state.primaryToolbarRect = {0, 0, 0, 0};
+    m_state.secondaryToolbarRect = {0, 0, 0, 0};
+    m_state.selectionSideRect = {0, 0, 0, 0};
+    m_state.toolbarGripRect = {0, 0, 0, 0};
+    m_state.isToolbarGripHovered = false;
+    m_state.hasCustomToolbarPos = false;
+    m_state.hasLockedToolbarAnchor = false;
+    m_state.isDraggingToolbar = false;
+    m_state.sizeHudRect = {0, 0, 0, 0};
+    m_state.sizeHudAspectBadgeRect = {0, 0, 0, 0};
+    m_state.lastSizeHudEdge = -1;
+    m_state.isSizeMenuOpen = false;
+    m_state.openSubmenu = SubmenuType::None;
+    m_state.sliderPopup.type = SliderPopupType::None;
+    m_state.sliderPopup.isDragging = false;
+    m_state.dropdownMenu.type = DropdownType::None;
+    m_state.toolbarLayoutValid = false;
+    m_state.toolbarLayoutLongImage = false;
+    m_state.toolbarLayoutViewport = {};
+    m_state.lockedToolbarViewport = {};
+    m_state.hasOverrideShortcutHintBounds = false;
+    m_state.overrideShortcutHintBounds = {};
+    m_state.detectedQrText.clear();
+    m_state.detectedQrItems.clear();
+    m_state.activeQrIndex = 0;
+    m_state.detectedQrIsUrl = false;
+    m_state.qrChipRect = {0, 0, 0, 0};
+    m_state.qrChipCopyRect = {0, 0, 0, 0};
+    m_state.qrChipOpenRect = {0, 0, 0, 0};
+    m_state.qrChipCycleRect = {0, 0, 0, 0};
+    m_state.isQrChipHovered = false;
+    m_state.isQrOpenHovered = false;
+    m_state.isQrCycleHovered = false;
+    m_state.qrResultPopup.reset();
+    m_state.selectionQrCachedRect = {};
+    ++m_state.selectionQrRequestSeq;
+    m_state.textEditEnteredTick = 0;
+    m_state.markup.resetSession();
+    m_state.loupeToastUntil = 0;
+    m_state.currentTool = MarkupTool::Rectangle;
+    m_state.isMarkupToolActive = false;
+    m_state.historyMode = false;
+    m_state.shiftTapCandidate = false;
+    m_state.isFadingOut = false;
+    m_state.fadeOutStart = 0;
+    m_state.longCanvas.reset();
+    m_state.recordSetup.scopeMode = RecordScopeMode::Region;
+    m_state.recordSetup.targetWindowHwnd = nullptr;
+    m_state.recordSetup.targetWindowTitle.clear();
+    m_state.recordSetup.lockTargetWindow = false;
+    m_state.recordSetup.requestOpenMoreSettings = false;
+    m_state.recordSetup.requestReselectRegion = false;
+    m_state.recordSetup.cachedWindows.clear();
+    m_state.recordSetup.cachedMonitors.clear();
+    m_state.recordModeDock = {};
+    m_state.recordSetup.captureTargetAppAudioOnly =
+        tools3000::core::ConfigManager::instance().get<bool>("/recording/captureTargetAppAudioOnly", true);
+}
+
+void CaptureOverlay::refreshMonitorCanvasRects() {
+    m_state.monitorCanvasRects.clear();
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        RECT winRc{};
+        if (GetWindowRect(m_hwnd, &winRc) &&
+            winRc.right > winRc.left && winRc.bottom > winRc.top) {
+            vx = winRc.left;
+            vy = winRc.top;
+            vw = winRc.right - winRc.left;
+            vh = winRc.bottom - winRc.top;
+        }
+    }
+    if (vw <= 0 || vh <= 0) {
+        return;
+    }
+
+    struct MonitorCanvasCtx {
+        int vx = 0;
+        int vy = 0;
+        float vw = 0.0f;
+        float vh = 0.0f;
+        std::vector<D2D1_RECT_F>* out = nullptr;
+    } ctx{vx, vy, static_cast<float>(vw), static_cast<float>(vh), &m_state.monitorCanvasRects};
+
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR hMon, HDC, LPRECT, LPARAM lParam) -> BOOL {
+            auto* c = reinterpret_cast<MonitorCanvasCtx*>(lParam);
+            if (!c || !c->out) return TRUE;
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(hMon, &mi)) {
+                const float l = (std::max)(0.0f, static_cast<float>(mi.rcMonitor.left - c->vx));
+                const float t = (std::max)(0.0f, static_cast<float>(mi.rcMonitor.top - c->vy));
+                const float r = (std::min)(c->vw, static_cast<float>(mi.rcMonitor.right - c->vx));
+                const float b = (std::min)(c->vh, static_cast<float>(mi.rcMonitor.bottom - c->vy));
+                if (r - l >= 64.0f && b - t >= 64.0f) {
+                    c->out->push_back(D2D1::RectF(l, t, r, b));
+                }
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+}
+
+void CaptureOverlay::loadUserMarkupPreferences(bool preserveSavedOutputFrame) {
+    auto& config = tools3000::core::ConfigManager::instance();
+    loadUserMarkupPreferencesFromConfig(m_state);
+
+    if (config.get<int>("/capture/beautyShellDefaultsVersion", 0) < 2) {
+        const std::string curShellTheme = config.get<std::string>("/capture/beautyShellTheme", "");
+        if (curShellTheme.empty() || curShellTheme == "aurora_purple" || curShellTheme == "studio_slate") {
+            config.set<std::string>("/capture/beautyShellTheme", "sunrise_coral");
+        }
+        config.set<int>("/capture/beautyShellDefaultsVersion", 2);
+    }
+
+    const std::string shellTheme = config.get<std::string>("/capture/beautyShellTheme", "sunrise_coral");
+    if (shellTheme == "studio_slate" || shellTheme == "aurora_purple") m_state.beautyShell.bgType = BeautyBackgroundType::StudioSlate;
+    else if (shellTheme == "paper_chalk" || shellTheme == "sunrise_coral") m_state.beautyShell.bgType = BeautyBackgroundType::PaperChalk;
+    else if (shellTheme == "silk_mist" || shellTheme == "emerald_sea") m_state.beautyShell.bgType = BeautyBackgroundType::SilkMist;
+    else if (shellTheme == "midnight_graphite" || shellTheme == "obsidian_dark") m_state.beautyShell.bgType = BeautyBackgroundType::MidnightGraphite;
+    else if (shellTheme == "pure_minimal" || shellTheme == "minimal_light") m_state.beautyShell.bgType = BeautyBackgroundType::PureMinimal;
+    else if (shellTheme == "airy_glacier") m_state.beautyShell.bgType = BeautyBackgroundType::AiryGlacier;
+    else if (shellTheme == "dusk_mountains") m_state.beautyShell.bgType = BeautyBackgroundType::DuskMountains;
+    else if (shellTheme == "misty_lake_dawn") m_state.beautyShell.bgType = BeautyBackgroundType::MistyLakeDawn;
+    else m_state.beautyShell.bgType = BeautyBackgroundType::SunriseCoral;
+    m_state.beautyShell.style = parseBeautyShellStyle(
+        config.get<std::string>("/capture/beautyShellStyle", "canvas"));
+    m_state.beautyShell.macTheme = parseBeautyMacTheme(
+        config.get<std::string>("/capture/beautyShellMacTheme", "auto"));
+    m_state.beautyShell.padding = config.get<int>("/capture/beautyShellPadding", kBeautyPaddingAuto);
+    m_state.beautyShell.cornerRadius = static_cast<float>(config.get<int>("/capture/beautyShellRadius", 12));
+
+    if (preserveSavedOutputFrame) {
+        m_state.beautyShell.enabled = config.get<bool>("/capture/beautyShellEnabled", false);
+        m_state.cornerRadius = static_cast<float>(config.get<double>("/screenshot/cornerRadius", 0.0));
+    } else {
+        m_state.beautyShell.enabled = false;
+        m_state.cornerRadius = 0.0f;
+    }
+
+    const std::string savedSizeUnit = config.get<std::string>("/capture/sizeUnit", "px");
+    m_state.sizeUnit = (savedSizeUnit == "dp")
+        ? CaptureState::SizeUnit::DeviceIndependentPixel
+        : CaptureState::SizeUnit::Pixel;
+    m_state.showPositionInHud = config.get<bool>("/capture/showSizePosition", true);
+    m_state.showUnitInHud = config.get<bool>("/capture/showSizeUnit", true);
+}
+
+void CaptureOverlay::startSelection(
+    const CaptureOptions& options,
+    OverlayMode mode,
+    RecordScopeMode initialRecordScope) {
+    tools3000::core::TraceId::Scope scope;
+    const auto totalStarted = std::chrono::steady_clock::now();
+
+    // 记录截图前的前台窗口及其是否处于窗口化/无边框全屏态：
+    // 若当前前台覆盖整屏（如游戏无边框全屏、播放器/浏览器 F11 全屏），需在创建覆盖层后动态移除 NonRudeHWND，
+    // 防止 Win11 explorer.exe (CRudeAppManager) 在 SetForegroundWindow(m_hwnd) 时退出 Rude Fullscreen 并抬起任务栏。
+    HWND capturedPrevFg = GetForegroundWindow();
+    if (m_hwnd && capturedPrevFg == m_hwnd) {
+        capturedPrevFg = m_prevForegroundHwnd;
+    }
+
+    // 防御性安全重置：若上次截图/录屏覆盖层未正常清理，先执行全量复位
+    if (m_hwnd || m_state.state.load() != OverlayState::Idle) {
+        realCancel();
+    }
+
+    m_prevForegroundHwnd = capturedPrevFg;
+    m_prevForegroundWasFullscreen = isWindowedFullscreenForeground(m_prevForegroundHwnd, m_hwnd);
+
+    // The virtual-desktop overlay is physically pixel-sized. Scale its HUD from
+    // the monitor under the pointer before DWrite resources are created, so the
+    // very first frame is already correct at 125%/150%/200%.
+    POINT cursorScreen{};
+    GetCursorPos(&cursorScreen);
+    m_state.options = options;
+    m_state.mode = mode;
+    m_state.dpiScale = dpiScaleAt(cursorScreen);
+    m_state.currentCursor = {
+        cursorScreen.x - GetSystemMetrics(SM_XVIRTUALSCREEN),
+        cursorScreen.y - GetSystemMetrics(SM_YVIRTUALSCREEN)};
+
+    const auto windowStarted = std::chrono::steady_clock::now();
+    if (!m_hwnd && (!m_hInstance || !createOverlayWindow(m_hInstance))) {
+        m_prevForegroundHwnd = nullptr;
+        m_prevForegroundWasFullscreen = false;
+        LOG_ERROR("无法启动截图: 覆盖层窗口初始化失败");
+        tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
+            tools3000::core::trWCstr(L"截图界面初始化失败，请重试", L"Failed to initialize capture overlay, please retry")});
+        if (m_closedCallback) m_closedCallback();
+        return;
+    }
+    syncNonRudeWindowProp();
+    tools3000::core::PerformanceMonitor::instance().recordLatency(
+        "screenshot.window", elapsedMilliseconds(windowStarted));
+
+    m_editPinnedCallback = nullptr;
+    m_editLongImageCallback = nullptr;
+    resetTransientOverlayState();
+    CaptureRegionHistory::instance().resetCursor();
+    m_state.state = OverlayState::Selecting;
+    m_state.dragStart = {0, 0};
+    m_state.dragEnd = {0, 0};
+    m_state.lastMousePos = m_state.currentCursor;
+
+    loadUserMarkupPreferences(true);
+
+    auto& config = tools3000::core::ConfigManager::instance();
+    std::string recFmt = config.get<std::string>("/recording/format", "mp4_h264");
+    std::string savedVideoFmt = config.get<std::string>("/recording/videoFormat", "");
+    if (recFmt != "gif") {
+        if (savedVideoFmt != recFmt) {
+            savedVideoFmt = recFmt;
+            config.set<std::string>("/recording/videoFormat", savedVideoFmt);
+        }
+    } else if (savedVideoFmt.empty() || savedVideoFmt == "gif") {
+        savedVideoFmt = "mp4_h264";
+    }
+    auto parseVideoFmt = [](const std::string& f) {
+        if (f == "mp4_h265") return RecordFormat::MP4_H265;
+        if (f == "webm_vp9") return RecordFormat::WebM_VP9;
+        return RecordFormat::MP4_H264;
+    };
+    m_state.recordSetup.preferredVideoFormat = parseVideoFmt(savedVideoFmt);
+    m_state.recordSetup.format = (recFmt == "gif")
+        ? RecordFormat::GIF
+        : m_state.recordSetup.preferredVideoFormat;
+    m_state.recordSetup.fps = std::clamp(config.get<int>("/recording/fps", 30), 1, 120);
+    const int bitrate = std::clamp(config.get<int>("/recording/bitrate", 8), 1, 100);
+    m_state.recordSetup.bitrateMbps = bitrate;
+    m_state.recordSetup.qualityLevel = recordBitrateToQualityLevel(bitrate);
+    bool defaultClickEff = config.get<bool>("/spotlight/clickRippleEnabled", false);
+    m_state.recordSetup.showClickEffects = config.get<bool>("/recording/showClickEffects", defaultClickEff);
+    m_state.recordSetup.showClickZoom = config.get<bool>("/recording/showClickZoom", true);
+    m_state.recordSetup.includeKeycast = config.get<bool>("/recording/includeKeycast", true);
+    m_state.recordSetup.captureSystemAudio = config.get<bool>("/recording/captureSystemAudio", kDefaultCaptureSystemAudio);
+    m_state.recordSetup.captureMicrophone = config.get<bool>("/recording/captureMicrophone", kDefaultCaptureMicrophone);
+    m_state.recordSetup.microphoneDeviceId = config.get<std::string>("/recording/microphoneDeviceId", "");
+    m_state.recordSetup.cachedMicDevices.clear();
+    m_state.recordSetup.cachedDefaultMicName.clear();
+    if (mode == OverlayMode::RecordRegion) {
+        const auto allDevs = AudioCapture::devices();
+        bool savedMicOnline = m_state.recordSetup.microphoneDeviceId.empty();
+        for (const auto& dev : allDevs) {
+            if (dev.systemAudio) continue;
+            std::wstring wname = tools3000::core::WinUtils::utf8ToWstring(dev.name);
+            if (wname.empty()) {
+                wname = L"Microphone";
+            }
+            if (dev.defaultDevice && m_state.recordSetup.cachedDefaultMicName.empty()) {
+                m_state.recordSetup.cachedDefaultMicName = wname;
+            }
+            if (!savedMicOnline && dev.id == m_state.recordSetup.microphoneDeviceId) {
+                savedMicOnline = true;
+            }
+            m_state.recordSetup.cachedMicDevices.emplace_back(dev.id, std::move(wname));
+            if (m_state.recordSetup.cachedMicDevices.size() >= 12) break;
+        }
+        // 外接耳机/麦克风已拔出离线时平滑回退系统默认，避免悬停显示失效设备
+        if (!savedMicOnline) {
+            m_state.recordSetup.microphoneDeviceId.clear();
+        }
+    }
+    m_state.recordSetup.studioMode = config.get<bool>("/recording/studioMode", true);
+    const bool autoZoomCfg = config.get<bool>("/recording/studioAutoZoom", true);
+    const int savedZoomMode = std::clamp(config.get<int>("/recording/studioZoomMode", autoZoomCfg ? 1 : 0), 0, 2);
+    m_state.recordSetup.zoomEffectMode = (m_state.recordSetup.studioMode && autoZoomCfg) ? (savedZoomMode == 0 ? 1 : savedZoomMode) : 0;
+    m_state.recordSetup.countdownSeconds = std::clamp(config.get<int>("/recording/countdownSeconds", 3), 0, 10);
+    m_state.recordSetup.hideDesktopIcons = config.get<bool>("/recording/hideDesktopIcons", false);
+    m_state.recordSetup.hideTaskbar = config.get<bool>("/recording/hideTaskbar", false);
+    m_state.recordSetup.typingAutoZoom = config.get<bool>("/recording/typingAutoZoom", false);
+    m_state.recordSetup.voiceEnhance = config.get<bool>("/recording/voiceEnhance", true);
+    m_state.recordSetup.requestOpenMoreSettings = false;
+    m_state.recordSetup.requestReselectRegion = false;
+    m_state.recordSetup.scopeMode = initialRecordScope;
+    if (mode == OverlayMode::RecordRegion) {
+        m_state.recordSetup.cachedWindows.clear();
+        if (isWgcWindowCaptureSupported()) {
+            const auto wins = enumerateCapturableWindows();
+            m_state.recordSetup.cachedWindows.reserve((std::min)(wins.size(), size_t{20}));
+            for (const auto& w : wins) {
+                if (!w.hwnd || !IsWindow(w.hwnd)) continue;
+                RecordWindowCandidate cand{};
+                cand.hwnd = w.hwnd;
+                cand.processId = w.processId;
+                cand.processName = tools3000::core::WinUtils::utf8ToWstring(w.processName);
+                cand.title = tools3000::core::WinUtils::utf8ToWstring(w.title);
+                cand.screenBounds = RECT{w.x, w.y, w.x + w.width, w.y + w.height};
+                m_state.recordSetup.cachedWindows.push_back(std::move(cand));
+                if (m_state.recordSetup.cachedWindows.size() >= 20) break;
+            }
+        }
+        m_state.recordSetup.cachedMonitors.clear();
+        struct MonitorEnumCtx {
+            std::vector<RecordMonitorCandidate>* out = nullptr;
+            bool zh = true;
+        } monCtx{&m_state.recordSetup.cachedMonitors, tools3000::core::isUiLanguageChinese()};
+        EnumDisplayMonitors(
+            nullptr, nullptr,
+            [](HMONITOR hMon, HDC, LPRECT, LPARAM lParam) -> BOOL {
+                auto* ctx = reinterpret_cast<MonitorEnumCtx*>(lParam);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(hMon, &mi) && ctx && ctx->out) {
+                    const int idx = static_cast<int>(ctx->out->size()) + 1;
+                    const int w = mi.rcMonitor.right - mi.rcMonitor.left;
+                    const int h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                    const bool isPrim = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                    RecordMonitorCandidate mc{};
+                    mc.hmon = hMon;
+                    mc.screenBounds = mi.rcMonitor;
+                    mc.isPrimary = isPrim;
+                    if (ctx->zh) {
+                        mc.label = isPrim
+                            ? std::format(L"显示器 {} (主屏 · {}×{})", idx, w, h)
+                            : std::format(L"显示器 {} ({}×{})", idx, w, h);
+                    } else {
+                        mc.label = isPrim
+                            ? std::format(L"Display {} (Primary · {}x{})", idx, w, h)
+                            : std::format(L"Display {} ({}x{})", idx, w, h);
+                    }
+                    ctx->out->push_back(std::move(mc));
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&monCtx));
+    }
+
+    const auto freezeStarted = std::chrono::steady_clock::now();
+    if (!freezeScreen()) {
+        LOG_ERROR("无法启动截图: 桌面底图捕获或上传失败");
+        tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
+            tools3000::core::trWCstr(L"无法捕获屏幕，请重试", L"Failed to capture screen, please retry")});
+        realCancel();
+        return;
+    }
+    tools3000::core::PerformanceMonitor::instance().recordLatency(
+        "screenshot.freeze", elapsedMilliseconds(freezeStarted));
+
+    const auto uploadStarted = std::chrono::steady_clock::now();
+    if (!m_renderer.updateScreenBitmap(m_state.frozenScreen)) {
+        LOG_ERROR("无法启动截图: 桌面底图上传失败");
+        tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
+            tools3000::core::trWCstr(L"无法显示屏幕截图，请重试", L"Failed to render screen capture, please retry")});
+        realCancel();
+        return;
+    }
+    tools3000::core::PerformanceMonitor::instance().recordLatency(
+        "screenshot.upload", elapsedMilliseconds(uploadStarted));
+
+    m_renderer.invalidate();
+
+    // 在截图全屏遮罩尚未显示前瞬间预采集桌面可见窗口 Z-Order 拓扑快照（零卡顿 + 零遮罩干扰）
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (options.autoDetectWindow) {
+        m_input.beginDetectionSession(vx, vy, vw, vh, &m_state.frozenScreen);
+        m_input.updateWindowDetectionAtCursor(m_hwnd, cursorScreen, /*allowAsyncRefine=*/true);
+    } else {
+        m_input.endDetectionSession();
+    }
+
+    SetWindowPos(m_hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW);
+    refreshMonitorCanvasRects();
+    setOverlayInputIsolation(true);
+
+    SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
+    if (options.showShortcutHints) {
+        const LONG pad = static_cast<LONG>(std::lround(52.0f * (m_state.dpiScale > 0.0f ? m_state.dpiScale : 1.0f)));
+        std::vector<RECT> initialAvoid = {
+            RECT{cursorScreen.x - pad, cursorScreen.y - pad, cursorScreen.x + pad, cursorScreen.y + pad}
+        };
+        ShortcutHintOverlay::instance().show(
+            mode == OverlayMode::RecordRegion
+                ? ShortcutHintContext::RecordSelecting
+                : ShortcutHintContext::CaptureSelecting,
+            cursorScreen,
+            initialAvoid);
+    } else {
+        ShortcutHintOverlay::instance().hide();
+    }
+    RedrawWindow(m_hwnd, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    SetCapture(m_hwnd);
+    SetForegroundWindow(m_hwnd);
+    SetActiveWindow(m_hwnd);
+    SetFocus(m_hwnd);
+    CaptureInput::ensureCursorVisible();
+    m_input.updateHoverCursor(m_state.currentCursor);
+    if (mode == OverlayMode::Screenshot) {
+        if (options.hasInitialRegion) {
+            (void)m_input.applyExplicitRegionSelection(
+                m_hwnd, options.initialRegion, options.initialRegionName);
+        } else if (options.autoApplyLastRegion) {
+            if (CaptureRegionHistory::instance().hasHistory()) {
+                (void)m_input.applyHistoryRegionSelection(m_hwnd, /*stepNewer=*/false);
+            } else {
+                m_input.showNoHistoryRegionToast(m_hwnd);
+            }
+        }
+    } else if (mode == OverlayMode::RecordRegion) {
+        if (initialRecordScope == RecordScopeMode::Fullscreen) {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            HMONITOR hMon = MonitorFromPoint(cursorScreen, MONITOR_DEFAULTTONEAREST);
+            RECT monRc{vx, vy, vx + vw, vy + vh};
+            if (hMon && GetMonitorInfoW(hMon, &mi)) {
+                monRc = mi.rcMonitor;
+            }
+            m_state.dragStart = {monRc.left - vx, monRc.top - vy};
+            m_state.dragEnd = {monRc.right - vx, monRc.bottom - vy};
+            m_state.cornerRadius = 0.0f;
+            m_state.aspectRatio = AspectRatioPreset::Free;
+            m_state.recordSetup.scopeMode = RecordScopeMode::Fullscreen;
+            m_state.recordSetup.lockTargetWindow = false;
+            m_state.recordSetup.targetWindowHwnd = nullptr;
+            m_state.recordSetup.targetWindowTitle.clear();
+            m_state.state = OverlayState::Selected;
+            m_state.isMarkupToolActive = false;
+            m_state.toolbarLayoutValid = false;
+            m_renderer.invalidate();
+        } else if (initialRecordScope == RecordScopeMode::Window) {
+            const bool zh = tools3000::core::isUiLanguageChinese();
+            m_state.loupeToastMessage = tools3000::core::trWCstrFor(
+                zh,
+                L"窗口录制模式：单击任意窗口或点击顶部「选窗口」列表",
+                L"Window mode: click any window or open the top Window list");
+            m_state.loupeToastUntil = GetTickCount() + 2600;
+            m_renderer.invalidate();
+        }
+    }
+    tools3000::core::accessibility::announceOverlay(
+        m_hwnd,
+        tools3000::core::trWCstr(L"截图选区。拖动鼠标选择区域；Enter 确认；Esc 取消。", L"Capture selection. Drag to select an area; Enter to confirm; Esc to cancel.")
+    );
+    tools3000::core::PerformanceMonitor::instance().recordLatency(
+        "screenshot", elapsedMilliseconds(totalStarted));
+}
+
+void CaptureOverlay::startEditPinned(const cv::Mat& image, const CaptureRegion& region,
+                                     std::function<void(const cv::Mat& newImage)> onFinished) {
+    if (image.empty() || region.width <= 0 || region.height <= 0) return;
+
+    if (m_hwnd || m_state.state.load() != OverlayState::Idle) {
+        realCancel();
+    }
+
+    POINT cursorScreen{};
+    GetCursorPos(&cursorScreen);
+    m_state.options = {};
+    m_state.options.showShortcutHints = tools3000::core::ConfigManager::instance().get<bool>(
+        "/capture/showShortcutHints", true);
+    m_state.mode = OverlayMode::Screenshot;
+    m_state.dpiScale = dpiScaleAt(cursorScreen);
+    m_state.currentCursor = {
+        cursorScreen.x - GetSystemMetrics(SM_XVIRTUALSCREEN),
+        cursorScreen.y - GetSystemMetrics(SM_YVIRTUALSCREEN)};
+
+    if (!m_hwnd && (!m_hInstance || !createOverlayWindow(m_hInstance))) {
+        LOG_ERROR("无法启动贴图编辑: 覆盖层窗口初始化失败");
+        if (onFinished) onFinished(cv::Mat{});
+        return;
+    }
+
+    m_editPinnedCallback = std::move(onFinished);
+    m_editPinnedMarkupCallback = nullptr;
+    m_editPinnedOriginalCleanBase.release();
+    m_editPinnedInitialRect = {};
+    m_editLongImageCallback = nullptr;
+    resetTransientOverlayState();
+    m_state.state = OverlayState::Selected;
+    m_state.overlayShowTick = GetTickCount();
+    loadUserMarkupPreferences(false);
+
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    m_state.dragStart = { region.x - vx, region.y - vy };
+    m_state.dragEnd = { m_state.dragStart.x + region.width, m_state.dragStart.y + region.height };
+
+    if (!freezeScreen()) {
+        LOG_ERROR("无法捕获屏幕底图用于贴图编辑");
+        realCancel();
+        return;
+    }
+
+    // 将贴图原图覆盖至对应选区区域（兼容缩放后的贴图尺寸，并确保 3 通道与 4 通道类型严格对齐）
+    cv::Rect roi(m_state.dragStart.x, m_state.dragStart.y, region.width, region.height);
+    roi &= cv::Rect(0, 0, m_state.frozenScreen.cols, m_state.frozenScreen.rows);
+    if (roi.width > 0 && roi.height > 0 && !image.empty() && !m_state.frozenScreen.empty()) {
+        try {
+            cv::Mat targetImage = image;
+            if (targetImage.cols != roi.width || targetImage.rows != roi.height) {
+                cv::resize(targetImage, targetImage, roi.size(), 0, 0, cv::INTER_LINEAR);
+            }
+            const int targetChannels = m_state.frozenScreen.channels();
+            if (targetChannels == 4 && targetImage.channels() == 3) {
+                cv::cvtColor(targetImage, targetImage, cv::COLOR_BGR2BGRA);
+            } else if (targetChannels == 3 && targetImage.channels() == 4) {
+                cv::cvtColor(targetImage, targetImage, cv::COLOR_BGRA2BGR);
+            } else if (targetChannels == 1 && targetImage.channels() != 1) {
+                cv::cvtColor(targetImage, targetImage, cv::COLOR_BGR2GRAY);
+            }
+            if (targetImage.type() == m_state.frozenScreen.type()) {
+                targetImage.copyTo(m_state.frozenScreen(roi));
+            } else {
+                targetImage.convertTo(targetImage, m_state.frozenScreen.type());
+                targetImage.copyTo(m_state.frozenScreen(roi));
+            }
+        } catch (const std::exception& ex) {
+            LOG_ERROR("贴图编辑底图复制异常: {}", ex.what());
+        } catch (...) {
+            LOG_ERROR("贴图编辑底图复制发生未知异常");
+        }
+    }
+
+    if (!m_renderer.updateScreenBitmap(m_state.frozenScreen)) {
+        LOG_ERROR("贴图编辑底图上传失败");
+        realCancel();
+        return;
+    }
+
+    m_renderer.invalidate();
+    m_input.endDetectionSession();
+
+    SetWindowPos(m_hwnd, HWND_TOPMOST,
+                 GetSystemMetrics(SM_XVIRTUALSCREEN),
+                 GetSystemMetrics(SM_YVIRTUALSCREEN),
+                 GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                 GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                 SWP_SHOWWINDOW);
+    refreshMonitorCanvasRects();
+    setOverlayInputIsolation(true);
+
+    if (m_state.options.showShortcutHints) {
+        ShortcutHintOverlay::instance().show(ShortcutHintContext::CaptureSelected, cursorScreen, {});
+    } else {
+        ShortcutHintOverlay::instance().hide();
+    }
+
+    SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
+    RedrawWindow(m_hwnd, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    SetCapture(m_hwnd);
+    SetForegroundWindow(m_hwnd);
+    SetActiveWindow(m_hwnd);
+    SetFocus(m_hwnd);
+    CaptureInput::ensureCursorVisible();
+    m_input.updateHoverCursor(m_state.currentCursor);
+    tools3000::core::accessibility::announceOverlay(
+        m_hwnd,
+        tools3000::core::trWCstr(L"截图标注。使用工具栏完成标注；Enter 确认；Esc 取消。", L"Capture annotation. Use the toolbar to annotate; Enter to confirm; Esc to cancel.")
+    );
+}
+
+void CaptureOverlay::startEditPinnedMarkup(
+    const cv::Mat& cleanBaseImage,
+    const std::vector<MarkupElement>& existingElements,
+    const CaptureRegion& pinScreenRect,
+    EditPinnedMarkupCallback onFinished) {
+    tools3000::core::TraceId::Scope scope;
+    if (cleanBaseImage.empty() || cleanBaseImage.cols <= 0 || cleanBaseImage.rows <= 0) {
+        if (onFinished) onFinished(false, {}, {}, {});
+        return;
+    }
+
+    if (m_hwnd || m_state.state.load() != OverlayState::Idle) {
+        realCancel();
+    }
+
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    const int imgW = cleanBaseImage.cols;
+    const int imgH = cleanBaseImage.rows;
+
+    // 超出虚拟桌面尺寸的贴图（如 0.35x 缩小的超长截图）自动切入 1:1 长画布精修工作台，彻底避免下采样糊化
+    if (vw > 0 && vh > 0 && (imgW > vw || imgH > vh)) {
+        if (!startEditLongImage(cleanBaseImage, 1, nullptr)) {
+            if (onFinished) onFinished(false, {}, {}, {});
+            return;
+        }
+        m_editLongImageCallback = nullptr;
+        m_editPinnedMarkupCallback = std::move(onFinished);
+        m_editPinnedOriginalCleanBase = cleanBaseImage.clone();
+        m_editPinnedInitialRect = cv::Rect(0, 0, imgW, imgH);
+        if (!existingElements.empty()) {
+            m_state.markup.importElements(existingElements);
+        }
+        m_renderer.markMarkupDirty();
+        m_renderer.invalidate();
+        return;
+    }
+
+    POINT cursorScreen{};
+    GetCursorPos(&cursorScreen);
+    m_state.options = {};
+    m_state.options.autoDetectWindow = false;
+    m_state.options.showShortcutHints = tools3000::core::ConfigManager::instance().get<bool>(
+        "/capture/showShortcutHints", true);
+    m_state.mode = OverlayMode::Screenshot;
+    m_state.dpiScale = dpiScaleAt(cursorScreen);
+    m_state.currentCursor = {cursorScreen.x - vx, cursorScreen.y - vy};
+
+    if (!m_hwnd && (!m_hInstance || !createOverlayWindow(m_hInstance))) {
+        LOG_ERROR("Failed to initialize overlay window for pinned markup editing");
+        if (onFinished) onFinished(false, {}, {}, {});
+        return;
+    }
+
+    m_editPinnedCallback = nullptr;
+    m_editPinnedMarkupCallback = std::move(onFinished);
+    m_editPinnedOriginalCleanBase = cleanBaseImage.clone();
+    m_editLongImageCallback = nullptr;
+    resetTransientOverlayState();
+    m_state.state = OverlayState::Selected;
+    m_state.overlayShowTick = GetTickCount();
+    loadUserMarkupPreferences(false);
+
+    // 以贴图中心为锚点在 1:1 原始物理像素空间展开编辑选区，严禁按 m_scale 对底图做任何有损缩放
+    const int pinCenterX = pinScreenRect.x + pinScreenRect.width / 2;
+    const int pinCenterY = pinScreenRect.y + pinScreenRect.height / 2;
+    POINT anchorPt{pinCenterX, pinCenterY};
+    HMONITOR hMon = MonitorFromPoint(anchorPt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    int screenLeft = pinCenterX - imgW / 2;
+    int screenTop = pinCenterY - imgH / 2;
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        const int monW = mi.rcMonitor.right - mi.rcMonitor.left;
+        const int monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        if (imgW <= monW && imgH <= monH) {
+            screenLeft = std::clamp(screenLeft, static_cast<int>(mi.rcMonitor.left), static_cast<int>(mi.rcMonitor.right - imgW));
+            screenTop = std::clamp(screenTop, static_cast<int>(mi.rcMonitor.top), static_cast<int>(mi.rcMonitor.bottom - imgH));
+        }
+    }
+    screenLeft = std::clamp(screenLeft, vx, vx + (std::max)(0, vw - imgW));
+    screenTop = std::clamp(screenTop, vy, vy + (std::max)(0, vh - imgH));
+
+    m_state.dragStart = {screenLeft - vx, screenTop - vy};
+    m_state.dragEnd = {m_state.dragStart.x + imgW, m_state.dragStart.y + imgH};
+
+    if (!freezeScreen()) {
+        LOG_ERROR("Failed to freeze screen for pinned markup editing");
+        realCancel();
+        return;
+    }
+
+    const cv::Rect roi(m_state.dragStart.x, m_state.dragStart.y, imgW, imgH);
+    const cv::Rect clippedRoi = roi & cv::Rect(0, 0, m_state.frozenScreen.cols, m_state.frozenScreen.rows);
+    m_editPinnedInitialRect = clippedRoi;
+    if (clippedRoi.width == imgW && clippedRoi.height == imgH && !m_state.frozenScreen.empty()) {
+        try {
+            cv::Mat targetImage = cleanBaseImage;
+            const int targetChannels = m_state.frozenScreen.channels();
+            if (targetChannels == 4 && targetImage.channels() == 3) {
+                cv::cvtColor(targetImage, targetImage, cv::COLOR_BGR2BGRA);
+            } else if (targetChannels == 3 && targetImage.channels() == 4) {
+                cv::cvtColor(targetImage, targetImage, cv::COLOR_BGRA2BGR);
+            } else if (targetChannels == 1 && targetImage.channels() != 1) {
+                cv::cvtColor(targetImage, targetImage, cv::COLOR_BGR2GRAY);
+            }
+            if (targetImage.type() == m_state.frozenScreen.type()) {
+                targetImage.copyTo(m_state.frozenScreen(clippedRoi));
+            } else {
+                targetImage.convertTo(targetImage, m_state.frozenScreen.type());
+                targetImage.copyTo(m_state.frozenScreen(clippedRoi));
+            }
+        } catch (const std::exception& ex) {
+            LOG_ERROR("Pinned markup clean base copy failed: {}", ex.what());
+        }
+    }
+
+    syncMarkupBase(
+        m_state.frozenScreen,
+        clippedRoi,
+        m_state.markupBaseReady,
+        m_state.markupBaseRect,
+        m_state.markup);
+    if (!existingElements.empty()) {
+        m_state.markup.importElements(existingElements);
+    }
+    m_renderer.markMarkupDirty();
+
+    if (!m_renderer.updateScreenBitmap(m_state.frozenScreen)) {
+        LOG_ERROR("Failed to upload frozen screen bitmap for pinned markup editing");
+        realCancel();
+        return;
+    }
+
+    m_renderer.invalidate();
+
+    SetWindowPos(m_hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW);
+    refreshMonitorCanvasRects();
+    setOverlayInputIsolation(true);
+
+    if (m_state.options.showShortcutHints) {
+        ShortcutHintOverlay::instance().show(ShortcutHintContext::CaptureSelected, cursorScreen, {});
+    } else {
+        ShortcutHintOverlay::instance().hide();
+    }
+
+    SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
+    RedrawWindow(m_hwnd, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    SetCapture(m_hwnd);
+    SetForegroundWindow(m_hwnd);
+    SetActiveWindow(m_hwnd);
+    SetFocus(m_hwnd);
+    CaptureInput::ensureCursorVisible();
+    m_input.updateHoverCursor(m_state.currentCursor);
+    tools3000::core::accessibility::announceOverlay(
+        m_hwnd,
+        tools3000::core::trWCstr(L"截图标注。使用工具栏完成标注；Enter 确认；Esc 取消。", L"Capture annotation. Use the toolbar to annotate; Enter to confirm; Esc to cancel.")
+    );
+}
+
+bool CaptureOverlay::startEditLongImage(
+    const cv::Mat& stitchedImage,
+    int frameCount,
+    std::function<void(const cv::Mat& finalImage, ScrollFinishAction action, int frameCount)> onFinished) {
+    tools3000::core::TraceId::Scope scope;
+    if (stitchedImage.empty() || stitchedImage.cols <= 0 || stitchedImage.rows <= 0) {
+        return false;
+    }
+
+    if (m_hwnd || m_state.state.load() != OverlayState::Idle) {
+        realCancel();
+    }
+
+    releaseFrozenSurface();
+    cv::Mat bgra;
+    if (stitchedImage.channels() == 4) {
+        bgra = stitchedImage.clone();
+    } else if (stitchedImage.channels() == 3) {
+        cv::cvtColor(stitchedImage, bgra, cv::COLOR_BGR2BGRA);
+    } else if (stitchedImage.channels() == 1) {
+        cv::cvtColor(stitchedImage, bgra, cv::COLOR_GRAY2BGRA);
+    } else {
+        bgra = stitchedImage.clone();
+    }
+    if (!bgra.isContinuous()) {
+        bgra = bgra.clone();
+    }
+    if (bgra.empty()) {
+        return false;
+    }
+
+    POINT cursorScreen{};
+    GetCursorPos(&cursorScreen);
+    HMONITOR hMon = MonitorFromPoint(cursorScreen, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT monRect{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        monRect = mi.rcMonitor;
+    }
+    // FocusAssistAvoidance: 物理高度主动缩减 1px，避免被 Windows Shell 误判为全屏独占触发专注助手免打扰
+    RECT winBounds{
+        monRect.left,
+        monRect.top,
+        std::max(monRect.left + 320L, monRect.right),
+        std::max(monRect.top + 240L, monRect.bottom - 1L)
+    };
+
+    m_state.options = {};
+    m_state.options.autoDetectWindow = false;
+    m_state.options.showShortcutHints = tools3000::core::ConfigManager::instance().get<bool>(
+        "/capture/showShortcutHints", true);
+    m_state.mode = OverlayMode::Screenshot;
+    m_state.dpiScale = dpiScaleAt(cursorScreen);
+    m_state.currentCursor = {
+        cursorScreen.x - winBounds.left,
+        cursorScreen.y - winBounds.top
+    };
+
+    HINSTANCE hInst = m_hInstance ? m_hInstance : GetModuleHandleW(nullptr);
+    if (!m_hwnd && (!hInst || !createOverlayWindow(hInst, &winBounds))) {
+        LOG_ERROR("无法启动长截图精修工作台: 覆盖层窗口初始化失败");
+        releaseFrozenSurface();
+        return false;
+    }
+
+    m_editPinnedCallback = nullptr;
+    m_editPinnedMarkupCallback = nullptr;
+    m_editPinnedOriginalCleanBase.release();
+    m_editPinnedInitialRect = {};
+    m_editLongImageCallback = std::move(onFinished);
+    resetTransientOverlayState();
+    loadUserMarkupPreferences(false);
+
+    m_state.frozenScreen = std::move(bgra);
+    m_state.state = OverlayState::Selected;
+    m_state.overlayShowTick = GetTickCount();
+    m_state.lastMousePos = m_state.currentCursor;
+    m_state.dragStart = {0, 0};
+    m_state.dragEnd = {m_state.frozenScreen.cols, m_state.frozenScreen.rows};
+
+    m_state.longCanvas.active = true;
+    m_state.longCanvas.frameCount = std::max(1, frameCount);
+    m_state.longCanvas.docWidth = m_state.frozenScreen.cols;
+    m_state.longCanvas.docHeight = m_state.frozenScreen.rows;
+    m_state.longCanvas.zoom = 0.0f; // 首帧在 updateLongCanvasLayout 中自动计算最佳阅读适宽缩放
+    m_state.longCanvas.fitZoom = 1.0f;
+    m_state.longCanvas.scrollX = 0.0f;
+    m_state.longCanvas.scrollY = 0.0f;
+
+    syncMarkupBase(
+        m_state.frozenScreen,
+        cv::Rect(0, 0, m_state.frozenScreen.cols, m_state.frozenScreen.rows),
+        m_state.markupBaseReady,
+        m_state.markupBaseRect,
+        m_state.markup);
+
+    if (!m_renderer.updateScreenBitmap(m_state.frozenScreen)) {
+        LOG_ERROR("长截图精修工作台底图上传失败");
+        m_editLongImageCallback = nullptr;
+        realCancel();
+        return false;
+    }
+
+    m_renderer.invalidate();
+
+    SetWindowPos(m_hwnd, HWND_TOPMOST,
+                 winBounds.left,
+                 winBounds.top,
+                 winBounds.right - winBounds.left,
+                 winBounds.bottom - winBounds.top,
+                 SWP_SHOWWINDOW);
+    setOverlayInputIsolation(true);
+
+    if (m_state.options.showShortcutHints) {
+        ShortcutHintOverlay::instance().show(ShortcutHintContext::CaptureSelected, cursorScreen, {});
+    } else {
+        ShortcutHintOverlay::instance().hide();
+    }
+
+    SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
+    RedrawWindow(m_hwnd, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    SetCapture(m_hwnd);
+    SetForegroundWindow(m_hwnd);
+    SetActiveWindow(m_hwnd);
+    SetFocus(m_hwnd);
+    CaptureInput::ensureCursorVisible();
+    m_input.updateHoverCursor(m_state.currentCursor);
+    tools3000::core::accessibility::announceOverlay(
+        m_hwnd,
+        tools3000::core::trWCstr(L"长截图精修工作台。拖动上下标尺无损裁切首尾，使用底部工具栏添加文字、序号与全部标注；Enter 完成；Esc 取消。", L"Long screenshot studio. Drag top and bottom handles to trim, use the toolbar to annotate; Enter to finish; Esc to cancel.")
+    );
+    LOG_INFO("长截图精修工作台已打开: 尺寸={}x{}, 拼接帧数={}",
+             m_state.frozenScreen.cols, m_state.frozenScreen.rows, m_state.longCanvas.frameCount);
+    return true;
+}
+
+bool CaptureOverlay::freezeScreen() {
+    releaseFrozenSurface();
+    int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+    if (w <= 0 || h <= 0) {
+        LOG_ERROR("无效的虚拟屏幕尺寸: {}x{}", w, h);
+        return false;
+    }
+
+    HDC hdcScreen = GetDC(nullptr);
+    if (!hdcScreen) {
+        LOG_ERROR("GetDC(nullptr) 失败, error={}", GetLastError());
+        return false;
+    }
+    HDC hdcMem = CreateCompatibleDC(hdcScreen);
+    if (!hdcMem) {
+        LOG_ERROR("CreateCompatibleDC 失败, error={}", GetLastError());
+        ReleaseDC(nullptr, hdcScreen);
+        return false;
+    }
+
+    BITMAPINFO bitmapInfo{};
+    bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bitmapInfo.bmiHeader.biWidth = w;
+    bitmapInfo.bmiHeader.biHeight = -h;  // 自顶向下 DIB
+    bitmapInfo.bmiHeader.biPlanes = 1;
+    bitmapInfo.bmiHeader.biBitCount = 32;
+    bitmapInfo.bmiHeader.biCompression = BI_RGB;
+    void* pixels = nullptr;
+    HBITMAP bitmap = CreateDIBSection(
+        hdcScreen, &bitmapInfo, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (!bitmap || !pixels) {
+        LOG_ERROR("CreateDIBSection 失败, error={}", GetLastError());
+        if (bitmap) DeleteObject(bitmap);
+        DeleteDC(hdcMem);
+        ReleaseDC(nullptr, hdcScreen);
+        return false;
+    }
+
+    // 老版本 Windows (< Win10 2004) 兜底：若系统不支持 WDA_EXCLUDEFROMCAPTURE，抓屏前临时净空外扩幽灵边框
+    PinBorderChromeWindow::instance().suspendForCapture();
+    HGDIOBJ previous = SelectObject(hdcMem, bitmap);
+    BOOL copied = BitBlt(
+        hdcMem, 0, 0, w, h, hdcScreen, x, y, SRCCOPY | CAPTUREBLT);
+    if (!copied && (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_INVALID_HANDLE)) {
+        // 第一重降级：在受限沙箱或无分层窗口权限环境尝试不带 CAPTUREBLT
+        copied = BitBlt(hdcMem, 0, 0, w, h, hdcScreen, x, y, SRCCOPY);
+    }
+    PinBorderChromeWindow::instance().resumeAfterCapture();
+    if (copied) {
+        // cv::Mat 直接引用 DIBSection 的像素；m_frozenBitmap 持有该存储，
+        // 因此在覆盖层关闭前引用始终有效。这里仍包含 BitBlt 的屏幕复制。
+        m_state.frozenScreen = cv::Mat(
+            h, w, CV_8UC4, pixels, static_cast<size_t>(w) * 4);
+        m_frozenBitmap = bitmap;
+        bitmap = nullptr;
+        LOG_DEBUG("截图覆盖层桌面底图捕获成功: {}x{} (坐标=[{}, {}])", w, h, x, y);
+    } else if (w > 0 && h > 0 && pixels != nullptr) {
+        // 第二重兜底：在无头 CI、受限沙箱会话或虚拟会话中，屏幕 DC 复制受系统限制。
+        // 使用安全底色兜底，确保截图窗口生命周期与交互管线具备极致容灾弹性。
+        LOG_WARN("截图覆盖层 BitBlt 受系统环境限制 (error={})，启用安全底图兜底", GetLastError());
+        std::memset(pixels, 0x1E, static_cast<size_t>(w) * 4 * h);
+        m_state.frozenScreen = cv::Mat(
+            h, w, CV_8UC4, pixels, static_cast<size_t>(w) * 4);
+        m_frozenBitmap = bitmap;
+        bitmap = nullptr;
+        copied = TRUE;
+    } else {
+        LOG_ERROR("截图覆盖层 BitBlt 失败, error={}", GetLastError());
+        m_state.frozenScreen.release();
+    }
+
+    SelectObject(hdcMem, previous);
+    if (bitmap) DeleteObject(bitmap);
+    DeleteDC(hdcMem);
+    ReleaseDC(nullptr, hdcScreen);
+
+    if (copied && !m_state.frozenScreen.empty() && m_state.options.includeCursor) {
+        CaptureFrameView frameView;
+        frameView.data = m_state.frozenScreen.data;
+        frameView.width = m_state.frozenScreen.cols;
+        frameView.height = m_state.frozenScreen.rows;
+        frameView.stride = static_cast<int>(m_state.frozenScreen.step[0]);
+        frameView.format = CapturePixelFormat::Bgra32;
+        CursorOverlay cursorOverlay;
+        cursorOverlay.applyPermanent(frameView, {x, y, w, h}, true);
+    }
+
+    return copied && !m_state.frozenScreen.empty();
+}
+
+void CaptureOverlay::releaseFrozenSurface() {
+    m_state.frozenScreen.release();
+    ++m_state.selectionOcrRequestSeq;
+    m_state.selectionOcrBlocks.clear();
+    m_state.selectionOcrCachedRect = {0, 0, 0, 0};
+    m_state.selectionOcrReady = false;
+    m_state.selectionOcrInFlight = false;
+    m_state.isTextMarkupStreaming = false;
+    m_state.liveTextMarkupPreviewSpans.clear();
+    if (m_frozenBitmap) {
+        DeleteObject(m_frozenBitmap);
+        m_frozenBitmap = nullptr;
+    }
+}
+
+void CaptureOverlay::cancel() {
+    realCancel();
+}
+
+void CaptureOverlay::setShortcutHintsEnabled(bool enabled) {
+    m_state.options.showShortcutHints = enabled;
+    if (!enabled) {
+        ShortcutHintOverlay::instance().hide();
+        return;
+    }
+    const auto current = m_state.state.load();
+    if (current == OverlayState::Idle || !isOverlayVisible()) return;
+    ShortcutHintContext context = ShortcutHintContext::CaptureSelecting;
+    if (m_state.mode == OverlayMode::RecordRegion) {
+        context = ShortcutHintContext::RecordSelecting;
+    } else if (current == OverlayState::Selected || current == OverlayState::Marking) {
+        context = ShortcutHintContext::CaptureSelected;
+    }
+    ShortcutHintOverlay::instance().show(context);
+    m_renderer.invalidate();
+}
+
+void CaptureOverlay::cleanupAfterDelivery(bool trimMemory) {
+    setOverlayInputIsolation(false);
+    m_state.dragging = false;
+    m_state.isMarking = false;
+    m_state.isManipulating = false;
+    m_state.hasManipulateStartElement = false;
+    m_state.isAdjustingSelection = false;
+    m_state.hasSelAdjustStart = false;
+    m_state.isAdjustingCornerRadius = false;
+    m_state.isHierarchyAnimating = false;
+    m_state.shiftTapCandidate = false;
+    m_state.isFadingOut = false;
+    m_state.animDetectedWindowRect = {};
+    m_state.targetDetectedWindowRect = {};
+    m_state.animVelocity = {};
+    m_state.longCanvas.reset();
+    m_state.toolbarLayoutLongImage = false;
+    if (m_hwnd) {
+        KillTimer(m_hwnd, 1);
+        KillTimer(m_hwnd, kTimerLongCanvasAutoScrollId);
+        m_renderer.releaseWindowResources();
+        HWND hwndToDestroy = m_hwnd;
+        m_hwnd = nullptr;
+        DestroyWindow(hwndToDestroy);
+    }
+    m_input.endDetectionSession();
+    m_state.markup.resetSession();
+    InpaintAsyncRefiner::instance().invalidateSessionAndClearCache();
+    m_state.detectedWindowHierarchy.clear();
+    m_state.detectedWindowHierarchyDescriptions.clear();
+    m_state.detectedWindowHierarchyRadii.clear();
+    m_state.detectedWindow = {};
+    releaseFrozenSurface();
+    if (m_closedCallback) m_closedCallback();
+
+    if (trimMemory) {
+        // 冷路径异步退场：严禁在 ShowToastEvent 尚未渲染弹出前同步执行 trimWorkingSet（会触发 40~150ms
+        // 进程工作集扫描与软缺页，直接拖慢首次截图完成反馈与剪贴板粘贴手感）；改由冷态防抖定时回收。
+        tools3000::core::WinUtils::scheduleQuietIdleTrim(1200);
+    }
+}
+
+bool CaptureOverlay::isWindowedFullscreenForeground(HWND fgHwnd, HWND selfHwnd) noexcept {
+    if (!fgHwnd || !IsWindow(fgHwnd) || fgHwnd == selfHwnd ||
+        !IsWindowVisible(fgHwnd) || IsIconic(fgHwnd)) {
+        return false;
+    }
+    if (fgHwnd == GetDesktopWindow() || fgHwnd == GetShellWindow()) {
+        return false;
+    }
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fgHwnd, &fgPid);
+    if (fgPid == GetCurrentProcessId()) {
+        return false;
+    }
+    wchar_t clsName[128]{};
+    const int clsLen = GetClassNameW(fgHwnd, clsName, static_cast<int>(std::size(clsName)));
+    if (clsLen > 0) {
+        if (_wcsicmp(clsName, L"Progman") == 0 ||
+            _wcsicmp(clsName, L"WorkerW") == 0 ||
+            _wcsicmp(clsName, L"Shell_TrayWnd") == 0 ||
+            _wcsicmp(clsName, L"Shell_SecondaryTrayWnd") == 0 ||
+            _wcsicmp(clsName, L"NotifyIconOverflowWindow") == 0) {
+            return false;
+        }
+    }
+    RECT fgRect{};
+    if (!GetWindowRect(fgHwnd, &fgRect)) {
+        return false;
+    }
+    HMONITOR hMon = MonitorFromWindow(fgHwnd, MONITOR_DEFAULTTONEAREST);
+    if (!hMon) {
+        return false;
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hMon, &mi)) {
+        return false;
+    }
+    const bool coversFullMonitor =
+        (fgRect.left <= mi.rcMonitor.left + 1 &&
+         fgRect.top <= mi.rcMonitor.top + 1 &&
+         fgRect.right >= mi.rcMonitor.right - 1 &&
+         fgRect.bottom >= mi.rcMonitor.bottom - 1);
+    if (!coversFullMonitor) {
+        return false;
+    }
+    const bool workAreaSmallerThanMonitor =
+        (mi.rcWork.left > mi.rcMonitor.left ||
+         mi.rcWork.top > mi.rcMonitor.top ||
+         mi.rcWork.right < mi.rcMonitor.right ||
+         mi.rcWork.bottom < mi.rcMonitor.bottom);
+    const LONG_PTR style = GetWindowLongPtrW(fgHwnd, GWL_STYLE);
+    const bool looksStandardMaximized =
+        IsZoomed(fgHwnd) &&
+        ((style & WS_CAPTION) == WS_CAPTION) &&
+        ((style & WS_THICKFRAME) != 0);
+    return workAreaSmallerThanMonitor || !looksStandardMaximized;
+}
+
+void CaptureOverlay::syncNonRudeWindowProp() noexcept {
+    if (!m_hwnd || !IsWindow(m_hwnd)) return;
+    if (m_prevForegroundWasFullscreen) {
+        RemovePropW(m_hwnd, L"NonRudeHWND");
+    } else {
+        SetPropW(m_hwnd, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
+    }
+}
+
+void CaptureOverlay::restoreFullscreenForeground(HWND prevFg, bool wasFullscreen) noexcept {
+    if (!wasFullscreen || !prevFg || !IsWindow(prevFg) ||
+        !IsWindowVisible(prevFg) || IsIconic(prevFg)) {
+        return;
+    }
+    SetForegroundWindow(prevFg);
+}
+
+void CaptureOverlay::realCancel() {
+    HWND prevFg = std::exchange(m_prevForegroundHwnd, nullptr);
+    const bool prevWasFullscreen = std::exchange(m_prevForegroundWasFullscreen, false);
+
+    if (m_state.state.load() != OverlayState::Idle &&
+        !m_state.frozenScreen.empty() &&
+        m_state.mode != OverlayMode::RecordRegion) {
+        saveUserMarkupPreferences(m_state);
+    }
+    setOverlayInputIsolation(false);
+    ShortcutHintOverlay::instance().hide();
+    auto editPinnedCb = std::move(m_editPinnedCallback);
+    m_editPinnedCallback = nullptr;
+    auto editPinnedMarkupCb = std::move(m_editPinnedMarkupCallback);
+    m_editPinnedMarkupCallback = nullptr;
+    m_editPinnedOriginalCleanBase.release();
+    m_editPinnedInitialRect = {};
+    const int savedLongFrames = m_state.longCanvas.frameCount;
+    auto editLongCb = std::move(m_editLongImageCallback);
+    m_editLongImageCallback = nullptr;
+
+    m_state.state = OverlayState::Idle;
+    m_state.dragging = false;
+    m_state.isMarking = false;
+    m_state.isManipulating = false;
+    m_state.hasManipulateStartElement = false;
+    m_state.isAdjustingSelection = false;
+    m_state.hasSelAdjustStart = false;
+    m_state.isAdjustingCornerRadius = false;
+    m_state.isFadingOut = false;
+    ReleaseCapture();
+    SetCursor(LoadCursor(nullptr, IDC_ARROW));
+
+    if (m_hwnd) {
+        tools3000::core::accessibility::hideOverlay(m_hwnd);
+        ShowWindow(m_hwnd, SW_HIDE);
+    }
+    if (!editPinnedCb && !editPinnedMarkupCb && !editLongCb) {
+        restoreFullscreenForeground(prevFg, prevWasFullscreen);
+    }
+    cleanupAfterDelivery();
+    if (editPinnedCb) {
+        editPinnedCb(cv::Mat{});
+    }
+    if (editPinnedMarkupCb) {
+        editPinnedMarkupCb(false, cv::Mat{}, cv::Mat{}, {});
+    }
+    if (editLongCb) {
+        editLongCb(cv::Mat{}, ScrollFinishAction::Cancelled, savedLongFrames);
+    }
+    ShortcutHintOverlay::instance().hide();
+}
+
+void CaptureOverlay::confirmSelection(CaptureCompletion completion) {
+    tools3000::core::TraceId::Scope scope;
+    if (m_state.state.load() == OverlayState::Idle) return;
+
+    if (m_state.mode != OverlayMode::RecordRegion) {
+        saveUserMarkupPreferences(m_state);
+    }
+
+    if (m_state.activeElement) {
+        m_state.activeElement->isActive = false;
+        m_state.activeElement->isEditing = false;
+        m_state.activeElement = nullptr;
+    }
+
+    int x1 = std::min(m_state.dragStart.x, m_state.dragEnd.x);
+    int y1 = std::min(m_state.dragStart.y, m_state.dragEnd.y);
+    int x2 = std::max(m_state.dragStart.x, m_state.dragEnd.x);
+    int y2 = std::max(m_state.dragStart.y, m_state.dragEnd.y);
+    int w = x2 - x1;
+    int h = y2 - y1;
+
+    if (w <= 0 || h <= 0) {
+        realCancel();
+        return;
+    }
+
+    cv::Mat cropped;
+    cv::Mat cleanBaseDelivered;
+    std::vector<MarkupElement> updatedElements;
+    if (m_state.mode != OverlayMode::RecordRegion) {
+        cv::Rect targetRect(x1, y1, w, h);
+        syncMarkupBase(m_state.frozenScreen, targetRect, m_state.markupBaseReady, m_state.markupBaseRect, m_state.markup);
+        if (m_state.markup.elementCount() > 0) {
+            if (m_state.markup.hasInpaintElements() &&
+                InpaintAsyncRefiner::instance().waitForPendingAi(800)) {
+                m_state.markup.invalidateFilterAndUnderlayCache();
+            }
+            cropped = m_state.markup.getCompositeImage();
+        } else {
+            cropped = cropMarkupBase(m_state.frozenScreen, targetRect);
+        }
+
+        if (m_editPinnedMarkupCallback) {
+            if (targetRect == m_editPinnedInitialRect && !m_editPinnedOriginalCleanBase.empty()) {
+                cleanBaseDelivered = m_editPinnedOriginalCleanBase.clone();
+            } else {
+                cleanBaseDelivered = cropMarkupBase(m_state.frozenScreen, targetRect);
+            }
+            updatedElements = m_state.markup.exportElements();
+        }
+
+        const bool bakedDecorations =
+            (m_state.beautyShell.enabled || m_state.cornerRadius > 0.5f) && !cropped.empty();
+        if (m_state.beautyShell.enabled && !cropped.empty()) {
+            cropped = applyBeautyShell(cropped, m_state.beautyShell);
+        } else if (m_state.cornerRadius > 0.5f && !cropped.empty()) {
+            cropped = applyRoundedCorners(cropped, m_state.cornerRadius);
+        }
+        if (bakedDecorations && m_editPinnedMarkupCallback) {
+            cleanBaseDelivered = cropped.clone();
+            updatedElements.clear();
+        }
+    }
+
+    int offsetX = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int offsetY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    RECT winRc{};
+    if (m_hwnd && IsWindow(m_hwnd) && GetWindowRect(m_hwnd, &winRc)) {
+        offsetX = winRc.left;
+        offsetY = winRc.top;
+    }
+    CaptureRegion region{x1 + offsetX, y1 + offsetY, w, h, m_state.cornerRadius};
+
+    auto editPinnedCb = std::move(m_editPinnedCallback);
+    m_editPinnedCallback = nullptr;
+    auto editPinnedMarkupCb = std::move(m_editPinnedMarkupCallback);
+    m_editPinnedMarkupCallback = nullptr;
+    m_editPinnedOriginalCleanBase.release();
+    m_editPinnedInitialRect = {};
+    const int savedLongFrames = m_state.longCanvas.frameCount;
+    auto editLongCb = std::move(m_editLongImageCallback);
+    m_editLongImageCallback = nullptr;
+    auto cb = m_state.callback;
+    auto rcb = m_state.recordCallback;
+    auto mode = m_state.mode;
+
+    if (!editPinnedCb && !editPinnedMarkupCb && !editLongCb) {
+        auto& regionHistory = CaptureRegionHistory::instance();
+        if (regionHistory.record(RECT{
+                region.x,
+                region.y,
+                region.x + region.width,
+                region.y + region.height
+            })) {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& entry : regionHistory.entries()) {
+                arr.push_back({
+                    {"id", entry.id},
+                    {"l", entry.rect.left},
+                    {"t", entry.rect.top},
+                    {"r", entry.rect.right},
+                    {"b", entry.rect.bottom},
+                    {"name", entry.name},
+                    {"pinned", entry.pinned},
+                    {"updatedAt", entry.updatedAt}
+                });
+            }
+            tools3000::core::ConfigManager::instance().set<nlohmann::json>(
+                "/capture/regionHistoryItems", arr);
+            tools3000::core::MessageBridge::instance().pushEvent(
+                "capture:regionHistoryChanged",
+                {
+                    {"items", arr},
+                    {"maxEntries", regionHistory.maxEntries()},
+                    {"pinnedCount", regionHistory.pinnedCount()}
+                });
+        }
+    }
+
+    // 阶段 1 (视觉退场): 立即同步隐藏覆盖层与提示窗，释放光标捕获，
+    // 确保录屏首帧不被遮挡，桌面视觉即刻恢复纯净交互。
+    setOverlayInputIsolation(false);
+    ShortcutHintOverlay::instance().hide();
+    m_state.state = OverlayState::Idle;
+    m_state.dragging = false;
+    m_state.isMarking = false;
+    m_state.isManipulating = false;
+    m_state.hasManipulateStartElement = false;
+    m_state.isAdjustingSelection = false;
+    m_state.hasSelAdjustStart = false;
+    m_state.isAdjustingCornerRadius = false;
+    m_state.isFadingOut = false;
+    ReleaseCapture();
+    SetCursor(LoadCursor(nullptr, IDC_ARROW));
+
+    HWND prevFg = std::exchange(m_prevForegroundHwnd, nullptr);
+    const bool prevWasFullscreen = std::exchange(m_prevForegroundWasFullscreen, false);
+
+    if (m_hwnd) {
+        tools3000::core::accessibility::hideOverlay(m_hwnd);
+        ShowWindow(m_hwnd, SW_HIDE);
+    }
+
+    const bool shouldRestoreFullscreenFg =
+        prevWasFullscreen &&
+        !editPinnedCb && !editPinnedMarkupCb && !editLongCb &&
+        completion.action != CaptureCompletionAction::SaveAs &&
+        completion.action != CaptureCompletionAction::Pin;
+    if (shouldRestoreFullscreenFg) {
+        restoreFullscreenForeground(prevFg, prevWasFullscreen);
+    }
+
+    // 阶段 2 & 3 (资源清理与业务交付):
+    // - 录屏选区模式：先销毁选区覆盖层并跳过 trimWorkingSet（防止热启动瞬间缺页抖动吞噬倒计时动画），随后立即启动录屏与 60FPS 倒计时圆盘；
+    // - 常规截图模式：同步执行剪贴板/落盘交付后，在冷路径销毁覆盖层并主动修剪物理工作集。
+    if (mode == OverlayMode::RecordRegion) {
+        const RecordSetupOptions recordSetupSnapshot = m_state.recordSetup;
+        cropped.release();
+        cleanBaseDelivered.release();
+        cleanupAfterDelivery(false);
+        if (rcb) rcb(region, recordSetupSnapshot);
+    } else {
+        if (!editPinnedCb && !editPinnedMarkupCb && !editLongCb) {
+            if (cb) cb(region, cropped, completion);
+        }
+        if (editPinnedCb && !cropped.empty()) {
+            editPinnedCb(cropped);
+        }
+        if (editPinnedMarkupCb && !cropped.empty()) {
+            editPinnedMarkupCb(true, cleanBaseDelivered, cropped, std::move(updatedElements));
+        }
+        if ((editPinnedCb || editPinnedMarkupCb) && !cropped.empty() &&
+            completion.action == CaptureCompletionAction::Copy) {
+            const bool copied = ScreenCapture::instance().copyToClipboard(cropped);
+            const bool isZh = tools3000::core::isUiLanguageChinese();
+            tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
+                copied
+                    ? (tools3000::core::trWCstrFor(isZh, L"已复制编辑后的贴图到剪贴板", L"Copied edited pin to clipboard"))
+                    : (tools3000::core::trWCstrFor(isZh, L"复制到剪贴板失败", L"Failed to copy to clipboard"))});
+        } else if ((editPinnedCb || editPinnedMarkupCb) && !cropped.empty() &&
+            (completion.action == CaptureCompletionAction::QuickSave ||
+             (completion.action == CaptureCompletionAction::SaveAs && !completion.filePath.empty()))) {
+            auto& cfg = tools3000::core::ConfigManager::instance();
+            const std::string fmtStr = cfg.get<std::string>("/capture/format", "png");
+            ImageFormat cfgFmt = ImageFormat::PNG;
+            if (fmtStr == "jpg" || fmtStr == "jpeg") cfgFmt = ImageFormat::JPEG;
+            else if (fmtStr == "webp") cfgFmt = ImageFormat::WebP;
+            else if (fmtStr == "bmp") cfgFmt = ImageFormat::BMP;
+            const int cfgQuality = std::clamp(cfg.get<int>("/capture/quality", 90), 1, 100);
+            const bool isExplicitSave =
+                (completion.action == CaptureCompletionAction::SaveAs && !completion.filePath.empty());
+            const ImageFormat targetFmt = isExplicitSave ? completion.format : cfgFmt;
+            const std::string targetPath = isExplicitSave ? completion.filePath : std::string{};
+            const std::string savedPath = ScreenCapture::instance().saveCapturedImage(
+                cropped, targetFmt, cfgQuality, targetPath, true);
+            const bool isZh = tools3000::core::isUiLanguageChinese();
+            tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
+                savedPath.empty()
+                    ? (tools3000::core::trWCstrFor(isZh, L"截图保存失败", L"Failed to save screenshot"))
+                    : (tools3000::core::trWCstrFor(isZh, L"截图已保存", L"Screenshot saved"))});
+        }
+        if (editLongCb) {
+            ScrollFinishAction finishAct = ScrollFinishAction::Confirm;
+            switch (completion.action) {
+                case CaptureCompletionAction::Copy:      finishAct = ScrollFinishAction::Copy; break;
+                case CaptureCompletionAction::Pin:       finishAct = ScrollFinishAction::Pin; break;
+                case CaptureCompletionAction::SaveAs:    finishAct = ScrollFinishAction::SaveAs; break;
+                case CaptureCompletionAction::QuickSave: finishAct = ScrollFinishAction::QuickSave; break;
+                case CaptureCompletionAction::Default:
+                default:                                 finishAct = ScrollFinishAction::Confirm; break;
+            }
+            editLongCb(cropped, finishAct, savedLongFrames);
+        }
+        // 先彻底释放局部全尺寸 cv::Mat 缓冲，再执行窗口销毁、堆紧缩与工作集修剪（杜绝先修剪后析构的时序倒置）
+        cropped.release();
+        cleanBaseDelivered.release();
+        updatedElements.clear();
+        updatedElements.shrink_to_fit();
+        cleanupAfterDelivery(true);
+    }
+    if (mode != OverlayMode::RecordRegion) {
+        ShortcutHintOverlay::instance().hide();
+    }
+}
+
+LRESULT CALLBACK CaptureOverlay::staticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    CaptureOverlay* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto createStruct = reinterpret_cast<CREATESTRUCT*>(lParam);
+        self = reinterpret_cast<CaptureOverlay*>(createStruct->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    } else {
+        self = reinterpret_cast<CaptureOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (self) {
+        try {
+            if (msg == WM_MOUSEACTIVATE) {
+                if (self->m_state.hoverMenu.modalDialogActive) {
+                    return MA_NOACTIVATEANDEAT;
+                }
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+                return MA_ACTIVATE;
+            }
+            if (msg == WM_CLOSE) {
+                self->realCancel();
+                return 0;
+            }
+            if (msg == WM_ACCESSIBILITY_INVOKE_TOOLBAR) {
+                self->m_input.invokeToolbarButton(static_cast<std::size_t>(wParam));
+                return 0;
+            }
+            if (msg == WM_INPAINT_REFINE_READY) {
+                if (self->m_state.state.load() != OverlayState::Idle && !self->m_state.isManipulating) {
+                    self->m_state.markup.invalidateFilterAndUnderlayCache();
+                    self->m_renderer.markMarkupDirty();
+                    self->m_renderer.invalidate();
+                }
+                return 0;
+            }
+            if (msg == WM_GETOBJECT) {
+                return tools3000::core::accessibility::respondToOverlayUiaGetObject(
+                    hwnd, wParam, lParam,
+                    {L"Tools3000.CaptureOverlay",
+                     L"Screenshot selection and annotation. Enter confirms. Escape cancels.",
+                     tools3000::core::accessibility::OverlayUiaRole::Pane, true},
+                     toolbarUiaActions(hwnd, self->m_state));
+            }
+            if (msg == WM_NCDESTROY) {
+                self->m_input.resetImeState();
+                if (self->m_hwnd == hwnd) {
+                    self->m_hwnd = nullptr;
+                }
+                self->setOverlayInputIsolation(false);
+                if (self->m_state.state.load() != OverlayState::Idle) {
+                    self->m_state.state = OverlayState::Idle;
+                    ShortcutHintOverlay::instance().hide();
+                }
+                tools3000::core::accessibility::disconnectOverlayUiaProvider(hwnd);
+            }
+            if (msg == WM_DISPLAYCHANGE) {
+                self->refreshMonitorCanvasRects();
+                self->m_state.hasLockedToolbarAnchor = false;
+                self->m_state.toolbarLayoutValid = false;
+                self->m_renderer.invalidate();
+                return 0;
+            }
+            if (msg == WM_PAINT) {
+                if (self->m_state.state.load() != OverlayState::Idle) {
+                    self->m_renderer.render(self->m_state);
+                }
+                ValidateRect(hwnd, nullptr);
+                return 0;
+            }
+            return self->m_input.handleMessage(hwnd, msg, wParam, lParam);
+        } catch (const std::exception& ex) {
+            LOG_ERROR("CaptureOverlay::staticWndProc caught unhandled exception (msg={}): {}", msg, ex.what());
+            if (auto lg = tools3000::core::Logger::instance()) lg->flush();
+            if (msg == WM_PAINT) {
+                ValidateRect(hwnd, nullptr);
+            }
+            try { self->realCancel(); } catch (...) {}
+            return 0;
+        } catch (...) {
+            LOG_ERROR("CaptureOverlay::staticWndProc caught unknown exception (msg={})", msg);
+            if (auto lg = tools3000::core::Logger::instance()) lg->flush();
+            if (msg == WM_PAINT) {
+                ValidateRect(hwnd, nullptr);
+            }
+            try { self->realCancel(); } catch (...) {}
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace tools3000::capture

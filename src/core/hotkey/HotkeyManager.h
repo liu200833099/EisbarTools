@@ -1,0 +1,251 @@
+#pragma once
+// ─────────────────────────────────────────────────────────────────────────────
+// HotkeyManager — 全局快捷键管理器
+//
+// 特性:
+//   1. 统一注册/注销全局快捷键（RegisterHotKey）
+//   2. 快捷键冲突检测（深度辨别内部插件冲突与外部系统/第三方应用冲突）
+//   3. 快捷键 → 回调映射（支持 lambda / std::function）
+//   4. 支持运行时动态修改快捷键绑定
+//   5. 自动处理 WM_HOTKEY 消息分发
+// ─────────────────────────────────────────────────────────────────────────────
+
+#ifndef TOOLS3000_CORE_HOTKEY_HOTKEYMANAGER_H
+#define TOOLS3000_CORE_HOTKEY_HOTKEYMANAGER_H
+
+#include "core/utils/Export.h"
+
+#include <windows.h>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <functional>
+#include <mutex>
+#include <atomic>
+#include <optional>
+#include <vector>
+
+namespace tools3000::core {
+
+/// 修饰键枚举（可组合使用）
+enum class ModKey : UINT {
+    None  = 0,
+    Alt   = MOD_ALT,
+    Ctrl  = MOD_CONTROL,
+    Shift = MOD_SHIFT,
+    Win   = MOD_WIN
+};
+
+inline ModKey operator|(ModKey a, ModKey b) {
+    return static_cast<ModKey>(static_cast<UINT>(a) | static_cast<UINT>(b));
+}
+
+/// 快捷键定义
+struct TOOLS3000CORE_API HotkeyDef {
+    ModKey modifiers = ModKey::None;
+    UINT virtualKey  = 0;            // VK_xxx 虚拟键码（双击修饰键时为 0）
+    bool doubleTap   = false;        // true 表示双击单一修饰键 (Double+Ctrl / Double+Alt / Double+Shift)
+
+    /// 是否为合法的修饰键双击热键
+    bool isDoubleTap() const noexcept;
+
+    /// 是否为空（未绑定）
+    bool isEmpty() const noexcept;
+
+    /// 人类可读的字符串表示 (如 "Ctrl+Shift+A" 或 "Double+Ctrl")
+    std::string toString() const;
+
+    /// 从字符串解析 (如 "Ctrl+Shift+A" / "Double+Ctrl" / "Ctrl+Ctrl")
+    static std::optional<HotkeyDef> fromString(const std::string& str);
+
+    /// 检查快捷键是否符合四级安全矩阵标准（杜绝打字劫持灾难）
+    bool isSafe() const;
+
+    bool operator==(const HotkeyDef& other) const {
+        return modifiers == other.modifiers && virtualKey == other.virtualKey && doubleTap == other.doubleTap;
+    }
+};
+
+using HotkeyCallback = std::function<void()>;
+
+/// 快捷键冲突详情
+struct HotkeyConflictInfo {
+    bool hasConflict = false;
+    std::string conflictType = "none";  // "none", "internal", "external", "unsafe"
+    std::string conflictWith;           // 冲突的插件或提示说明
+};
+
+/// 已注册的快捷键信息
+struct HotkeyEntry {
+    int id = 0;                 // RegisterHotKey 的 ID
+    HotkeyDef def;              // 快捷键定义
+    std::string name;           // 人类可读名称 (如 "截图", "暂停手势")
+    HotkeyCallback callback;    // 触发回调
+    bool registered = false;    // false = 已禁用、会话外卸下，或当前组合键被占用
+    bool armed = true;          // false = 会话外主动不占用系统热键
+    bool featureEnabled = true; // false = 所属主功能/子功能已关闭：物理卸键、释放冲突并从快捷键一览表隐藏（保留自定义键位无损恢复）
+    bool conflict = false;      // 是否存在冲突
+    std::string conflictType = "none"; // "none" | "internal" | "external" | "unsafe"
+    std::string conflictWith;   // 冲突关联说明
+    bool useHook = false;       // 是否由底层键盘钩子接管
+    bool preferHook = false;    // 是否强制优先走底层键盘钩子（用于支持物理修饰键连射，如粘贴队列 Alt+Q）
+    bool suspendedByFullscreen = false; // 是否因全屏游戏防打扰临时挂起卸下
+    bool suspendedByRemote = false;     // 是否因远控窗口前台激活临时挂起让位
+    bool suspendedByPause = false;      // 是否因快捷键静默录制模式临时卸下
+    bool suspendedByApp = false;        // 是否因当前前台应用命中避让规则临时卸下让位
+    bool suspendedByCaptureModal = false; // 是否因截图模态遮罩激活临时挂起让位（保障截图内任意自定义键零劫持）
+    std::string scope = "global";       // 作用域语义: "global" | "recording" | "dialog"
+    std::vector<std::string> excludedApps; // 该热键专属避让进程名单（小写进程名，如 ssms.exe）
+};
+
+class TOOLS3000CORE_API HotkeyManager {
+public:
+    static HotkeyManager& instance();
+
+    /// 判断快捷键是否可由底层键盘钩子接管
+    static bool canFallbackToHook(const HotkeyDef& def);
+
+    /// 判断是否为单功能键（F1~F24, PrintScreen, Pause 等）
+    static bool isSingleFunctionKey(const HotkeyDef& def);
+
+    /// 初始化（需要传入消息窗口的 HWND）
+    void initialize(HWND messageWindow);
+
+    /// 关闭（注销所有快捷键）
+    void shutdown();
+
+    /// 注册快捷键
+    /// @param preferHook 为 true 时优先由底层键盘钩子接管（支持按住修饰键连射且不受 SendInput 软弹起干扰）
+    /// @return true=注册成功, false=快捷键冲突或注册失败
+    bool registerHotkey(const std::string& name, const HotkeyDef& def, HotkeyCallback callback, bool preferHook = false);
+
+    /// 注销快捷键
+    void unregisterHotkey(const std::string& name);
+
+    /// 修改已注册快捷键的绑定
+    bool rebindHotkey(const std::string& name, const HotkeyDef& newDef);
+
+    /// Disable a binding while retaining its name and callback so it can be
+    /// re-enabled from settings without restarting the plugin.
+    bool clearHotkey(const std::string& name);
+
+    /// 会话外卸下/重新占用系统热键。卸下后设置页仍显示绑定，前台应用能收到该组合键。
+    bool setHotkeyArmed(const std::string& name, bool armed);
+
+    /// 主功能/子功能启停同步（SSOT）：
+    /// - enabled == false：立即物理卸下 OS 热键/钩子、释放内部冲突并从 getAllHotkeys() 一览表隐藏，同时完整保留用户自定义键位；
+    /// - enabled == true：无损恢复原键位与 OS 热键挂载，并立即重新呈现在快捷键一览表中。
+    /// 支持先声明后注册（消除插件初始化时序竞态）。
+    bool setHotkeyFeatureEnabled(const std::string& name, bool enabled);
+    void setHotkeysFeatureEnabled(const std::vector<std::string>& names, bool enabled);
+    bool isHotkeyFeatureEnabled(const std::string& name) const;
+
+    /// 设置快捷键的作用域标签（"global" | "recording" | "dialog"），供总览页与单页徽章单一事实源展示
+    bool setHotkeyScope(const std::string& name, const std::string& scope);
+
+    /// 检查快捷键是否已被占用
+    bool isConflict(const HotkeyDef& def) const;
+
+    /// 探测快捷键是否与内部插件或外部系统/第三方软件冲突
+    HotkeyConflictInfo checkConflict(const HotkeyDef& def, const std::string& currentName = "") const;
+
+    /// 处理 WM_HOTKEY 消息（在消息循环中调用）
+    void handleHotkeyMessage(WPARAM wParam);
+
+    /// 获取所有已注册快捷键（用于 UI 显示，附带冲突分析）
+    std::vector<HotkeyEntry> getAllHotkeys() const;
+
+    /// 查询单条已注册快捷键的当前绑定定义（未注册返回 std::nullopt；已清空返回空 HotkeyDef）
+    std::optional<HotkeyDef> getHotkeyDef(const std::string& name) const;
+
+    /// 查询快捷键当前展示字符串（优先读取已注册状态，未注册时回退配置值，已清空则返回空字符串）
+    std::string resolveHotkeyDisplayString(const std::string& name, const std::string& defaultFallback) const;
+
+    /// 设置快捷键分发暂停状态（例如用户在 UI 中录制按键时临时物理卸载系统热键避免拦截）
+    void setPaused(bool paused);
+    bool isPaused() const;
+
+    /// 全屏游戏智能静默：进入游戏时物理卸下 RegisterHotKey 与钩子热键（如将 F1 归还给 Dota 2），切出游戏后自动恢复
+    void setFullscreenSuspended(bool suspended);
+    bool isFullscreenSuspended() const;
+
+    /// 远控桌面智能让位：远控客户端获焦时物理卸下本地全局热键（如将 F1/Alt+Space 归还给远端主机），失焦后自动恢复
+    void setRemoteSuspended(bool suspended);
+    bool isRemoteSuspended() const;
+
+    /// 截图模态遮罩上下文让位：截图选区/标注/精修界面激活时临时物理卸下非录屏全局热键，
+    /// 确保用户在截图内自定义为 F3 / Ctrl+Shift+O / Alt+X / Alt+Space 等任意键均 100% 直达截图界面而不被 RegisterHotKey 截胡
+    void setCaptureModalSuspended(bool suspended);
+    bool isCaptureModalSuspended() const;
+
+    /// 进程名规范化与热键按前台应用避让判定（纯静态逻辑，支持离线单测）
+    static std::string normalizeProcessName(std::string_view raw);
+    static bool isProcessExcluded(
+        std::string_view activeProcessLower,
+        const std::vector<std::string>& globalExclusions,
+        const std::vector<std::string>& perHotkeyExclusions);
+
+    /// 全局热键免打扰进程名单（命中时临时卸下所有全局热键并交还前台应用）
+    void setGlobalExcludedApps(const std::vector<std::string>& apps);
+    std::vector<std::string> getGlobalExcludedApps() const;
+
+    /// 单条热键专属避让进程名单（如 Translate Selection 避让 ssms.exe / emacs.exe）
+    void setHotkeyExcludedApps(const std::string& name, const std::vector<std::string>& apps);
+    std::vector<std::string> getHotkeyExcludedApps(const std::string& name) const;
+    std::unordered_map<std::string, std::vector<std::string>> getAllPerHotkeyExcludedApps() const;
+
+    /// 前台窗口切换通知（事件驱动，精准按单条热键增量卸下/重挂，不干扰无关热键）
+    void updateForegroundProcess(const std::string& processName);
+
+    /// 依赖倒置扩展点：由宿主注册外部模块（如鼠标聚光灯双击 Ctrl）的双击冲突探测与自动让位回调
+    void setExternalDoubleTapConflictChecker(std::function<std::string(ModKey)> checker);
+    void setExternalDoubleTapYieldHandler(std::function<bool(ModKey)> handler);
+    bool yieldExternalDoubleTapIfNeeded(ModKey mod);
+
+    /// 依赖倒置扩展点：宿主上下文贴图拦截（例如剪贴板悬浮窗可见且高亮选中历史图片时，
+    /// 按下 Pin Paste 热键直接贴图所选历史图片，返回 true 表示已消费；否则回退常规贴图流程）
+    void setContextualPinPasteHandler(std::function<bool()> handler);
+    bool tryInvokeContextualPinPaste() const;
+
+private:
+    HotkeyManager() = default;
+    HotkeyManager(const HotkeyManager&) = delete;
+    HotkeyManager& operator=(const HotkeyManager&) = delete;
+
+    int generateId();
+    bool bindEntryOsHotkeyLocked(
+        int id,
+        const HotkeyDef& def,
+        const std::string& name,
+        const HotkeyCallback& callback,
+        bool preferHook,
+        bool& outUseHook);
+    bool shouldSuspendForAppLocked(const std::string& name) const;
+    bool shouldSuspendForCaptureModalLocked(const HotkeyEntry& entry) const noexcept;
+    void syncAppExclusionsLocked();
+    bool applyHotkeyFeatureEnabledLocked(const std::string& name, bool enabled);
+    std::string checkExternalDoubleTapConflictLocked(const HotkeyDef& def) const;
+
+    HWND m_hwnd = nullptr;
+    std::atomic<DWORD> m_ownerThreadId{0};
+    std::unordered_map<std::string, HotkeyEntry> m_hotkeys;  // name → entry
+    std::unordered_map<int, std::string> m_idToName;         // id → name (反向查找)
+    std::unordered_set<std::string> m_disabledFeatureHotkeys; // 主功能关闭态热键集合（先声明后注册亦生效）
+    std::vector<std::string> m_globalExcludedApps;
+    std::unordered_map<std::string, std::vector<std::string>> m_perHotkeyExcludedApps;
+    std::string m_activeForegroundProcessLower;
+    std::function<std::string(ModKey)> m_externalDoubleTapConflictChecker;
+    std::function<bool(ModKey)> m_externalDoubleTapYieldHandler;
+    std::function<bool()> m_contextualPinPasteHandler;
+    mutable std::mutex m_mutex;
+    std::atomic<int> m_nextId{1};
+    std::atomic<bool> m_paused{false};
+    std::atomic<bool> m_fullscreenSuspended{false};
+    std::atomic<bool> m_remoteSuspended{false};
+    std::atomic<bool> m_captureModalSuspended{false};
+};
+
+}  // namespace tools3000::core
+
+#endif  // TOOLS3000_CORE_HOTKEY_HOTKEYMANAGER_H
