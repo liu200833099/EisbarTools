@@ -64,7 +64,10 @@
     "system_auto": "多螢幕與網路",
     "perf_guard": "記憶體取證",
     "quick_hide": "老闆鍵隱藏",
-    "screen_magnifier": "螢幕放大鏡"
+    "screen_magnifier": "螢幕放大鏡",
+    "desktop_pet": "桌面寵物",
+    "mouse_sound": "滑鼠音效",
+    "keyboard_sound": "鍵盤音效"
   },
   "navSubtitle": {
     "stats": "按鍵與滑鼠活動使用統計",
@@ -97,7 +100,10 @@
     "system_auto": "定時多螢幕 CCD 快照切換與有線斷網自動回退 WiFi",
     "perf_guard": "提交記憶體耗盡自動擷取 Top 處理程序取證與工作列效能條",
     "quick_hide": "QuickHide 依處理程序一鍵隱藏、自動靜音/暫停與等比縮放",
-    "screen_magnifier": "按住滑鼠中鍵即時局部放大，與滑鼠手勢零衝突"
+    "screen_magnifier": "按住滑鼠中鍵即時局部放大，與滑鼠手勢零衝突",
+    "desktop_pet": "將北極熊拖曳到桌面上喜歡的位置，調整牠的大小",
+    "mouse_sound": "單獨調整滑鼠點擊音量",
+    "keyboard_sound": "單獨調整鍵盤敲擊音量"
   },
   "extension": {
     "statusRunning": "執行中",
@@ -583,6 +589,18 @@
       "keyboard_remapper": {
         "name": "鍵盤映射",
         "description": "基於 Rust 的統一鍵盤映射引擎：支援單鍵改鍵、快捷鍵改快捷鍵、無黑框帶參啟動命令列/外部程式，以及可選的 CapsLock 引導層與分應用獨立設定。預設關閉，零鉤子零佔用。"
+      },
+      "desktop_pet": {
+        "name": "桌面寵物",
+        "description": "打字時，北極熊會用兩隻前掌交替拍鍵，不顯示按鍵名稱。牠也會跟著滑鼠移動，並對點擊做出反應。"
+      },
+      "mouse_sound": {
+        "name": "滑鼠音效",
+        "description": "點擊滑鼠時，播放在本機合成的點擊聲。"
+      },
+      "keyboard_sound": {
+        "name": "鍵盤音效",
+        "description": "按下鍵盤按鍵時，播放在本機合成的敲擊聲。"
       }
     },
     "title": "功能模組與擴充外掛",
@@ -2097,7 +2115,10 @@
     "kw_system_auto": "顯示器 多螢幕 快照 定時 切屏 wifi 有線 斷網 display ccd network",
     "kw_perf_guard": "記憶體 提交記憶體 效能 懸浮窗 取證 cpu commit perf taskbar",
     "kw_quick_hide": "老闆鍵 隱藏 靜音 縮放 dnf quickhide boss key mute",
-    "kw_screen_magnifier": "放大鏡 中鍵 局部放大 magnifier zoom"
+    "kw_screen_magnifier": "放大鏡 中鍵 局部放大 magnifier zoom",
+    "kw_desktop_pet": "桌寵 北極熊 拖曳 拍鍵 鍵盤 滑鼠 大小 縮放 desktop pet polar bear",
+    "kw_mouse_sound": "滑鼠 點擊 按鍵聲 音效 聲音 音量 mouse click sound volume",
+    "kw_keyboard_sound": "鍵盤 打字 敲擊 按鍵聲 音效 聲音 音量 keyboard typing sound volume"
   },
   "onboarding": {
     "welcomeTitle": "歡迎使用 EisbarTools",
@@ -5210,6 +5231,12 @@
     "qhCtxRestoreNow": "立即還原此項",
     "qhScaleModalTitle": "設定視窗縮放比例",
     "qhCancelBtn": "取消",
-    "qhApplyScaleBtn": "套用並儲存"
+    "qhApplyScaleBtn": "套用並儲存",
+    "petEnableLabel": "啟用桌面寵物",
+    "petScale": "桌寵縮放",
+    "mouseSoundEnableLabel": "啟用滑鼠音效",
+    "mouseVolume": "滑鼠音量",
+    "keyboardSoundEnableLabel": "啟用鍵盤音效",
+    "keyboardVolume": "鍵盤音量"
   }
 }

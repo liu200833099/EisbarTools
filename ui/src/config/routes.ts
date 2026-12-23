@@ -34,6 +34,9 @@ import {
   Activity,
   EyeOff,
   ZoomIn,
+  PawPrint,
+  MousePointerClick,
+  KeyboardMusic,
   type LucideIcon,
 } from 'lucide-react';
 import { KeyboardRemapIcon } from '../components/icons/KeyboardRemapIcon';
@@ -63,6 +66,9 @@ export type BuiltinNavId =
   | 'perf_guard'
   | 'quick_hide'
   | 'screen_magnifier'
+  | 'desktop_pet'
+  | 'mouse_sound'
+  | 'keyboard_sound'
   | 'stats'
   | 'performance'
   | 'about';
@@ -83,7 +89,7 @@ export interface RouteItemConfig {
   toneEnd: string;       // 精工 Squircle 模块徽标渐变终止色
   canvasWidth?: PageCanvasWidth; // 内容画布语义天花板: reading (960px) / workspace (1280px)
   fallbackLabel?: string;
-  requiresPlugin?: 'gesture' | 'capture' | 'search' | 'clipboard' | 'text_expander' | 'window_manager' | 'keyboard_remapper' | 'dialogenhancer' | 'dialog_enhancer' | 'file_locksmith' | 'keycast' | 'spotlight' | 'remote_boost' | 'picasa_viewer' | 'battery_hub' | 'system_auto' | 'perf_guard' | 'quick_hide' | 'screen_magnifier';
+  requiresPlugin?: 'gesture' | 'capture' | 'search' | 'clipboard' | 'text_expander' | 'window_manager' | 'keyboard_remapper' | 'dialogenhancer' | 'dialog_enhancer' | 'file_locksmith' | 'keycast' | 'spotlight' | 'remote_boost' | 'picasa_viewer' | 'battery_hub' | 'system_auto' | 'perf_guard' | 'quick_hide' | 'screen_magnifier' | 'desktop_pet' | 'mouse_sound' | 'keyboard_sound';
 }
 
 export const APP_ROUTES: readonly RouteItemConfig[] = [
@@ -119,6 +125,9 @@ export const APP_ROUTES: readonly RouteItemConfig[] = [
   { id: 'perf_guard', labelKey: 'nav.perf_guard', subtitleKey: 'navSubtitle.perf_guard', category: 'core_tools', icon: Activity, toneStart: '#06b6d4', toneEnd: '#0284c7', canvasWidth: 'reading', requiresPlugin: 'perf_guard' },
   { id: 'quick_hide', labelKey: 'nav.quick_hide', subtitleKey: 'navSubtitle.quick_hide', category: 'core_tools', icon: EyeOff, toneStart: '#6366f1', toneEnd: '#4f46e5', canvasWidth: 'reading', requiresPlugin: 'quick_hide' },
   { id: 'screen_magnifier', labelKey: 'nav.screen_magnifier', subtitleKey: 'navSubtitle.screen_magnifier', category: 'core_tools', icon: ZoomIn, toneStart: '#f59e0b', toneEnd: '#d97706', canvasWidth: 'reading', requiresPlugin: 'screen_magnifier' },
+  { id: 'desktop_pet', labelKey: 'nav.desktop_pet', subtitleKey: 'navSubtitle.desktop_pet', category: 'core_tools', icon: PawPrint, toneStart: '#38bdf8', toneEnd: '#0284c7', canvasWidth: 'reading', requiresPlugin: 'desktop_pet' },
+  { id: 'mouse_sound', labelKey: 'nav.mouse_sound', subtitleKey: 'navSubtitle.mouse_sound', category: 'core_tools', icon: MousePointerClick, toneStart: '#14b8a6', toneEnd: '#0d9488', canvasWidth: 'reading', requiresPlugin: 'mouse_sound' },
+  { id: 'keyboard_sound', labelKey: 'nav.keyboard_sound', subtitleKey: 'navSubtitle.keyboard_sound', category: 'core_tools', icon: KeyboardMusic, toneStart: '#8b5cf6', toneEnd: '#7c3aed', canvasWidth: 'reading', requiresPlugin: 'keyboard_sound' },
 
   // ── 洞察与关于 ────────────────────────────────────────────────────────────
   { id: 'stats', labelKey: 'nav.stats', subtitleKey: 'navSubtitle.stats', category: 'insights', icon: BarChart3, toneStart: '#22c55e', toneEnd: '#16a34a', canvasWidth: 'workspace' },
@@ -161,7 +170,7 @@ export const PLUGIN_DOMAIN_GROUPS: readonly PluginDomainGroupMeta[] = [
   {
     id: 'device_system',
     titleKey: 'plugins.domainDeviceSystem',
-    pluginIds: ['battery_hub', 'system_auto', 'perf_guard', 'quick_hide', 'screen_magnifier'],
+    pluginIds: ['battery_hub', 'system_auto', 'perf_guard', 'quick_hide', 'screen_magnifier', 'desktop_pet', 'mouse_sound', 'keyboard_sound'],
   },
 ];
 

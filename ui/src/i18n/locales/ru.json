@@ -64,7 +64,10 @@
     "system_auto": "Display & Network",
     "perf_guard": "Memory Forensics",
     "quick_hide": "QuickHide Boss Key",
-    "screen_magnifier": "Screen Magnifier"
+    "screen_magnifier": "Screen Magnifier",
+    "desktop_pet": "Питомец на рабочем столе",
+    "mouse_sound": "Звуки мыши",
+    "keyboard_sound": "Звуки клавиатуры"
   },
   "navSubtitle": {
     "stats": "Статистика активности клавиатуры и мыши",
@@ -97,7 +100,10 @@
     "system_auto": "Scheduled multi-monitor CCD snapshots with LUID remapping & wired-drop WiFi auto-failover",
     "perf_guard": "Commit-memory exhaustion forensics, daily CSV history & non-activating taskbar performance bar",
     "quick_hide": "QuickHide per-process window hide (with DNF_WND_CHAT), WASAPI session mute/suspend & proportional scaling",
-    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch"
+    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch",
+    "desktop_pet": "Перетащите белого медведя в удобное место и настройте его размер",
+    "mouse_sound": "Настройте громкость щелчков мыши отдельно",
+    "keyboard_sound": "Настройте громкость нажатий клавиш отдельно"
   },
   "extension": {
     "statusRunning": "Работает",
@@ -583,6 +589,18 @@
       "keyboard_remapper": {
         "name": "Переназначение клавиш",
         "description": "Единый Rust-движок переназначения клавиш: одиночные клавиши, сочетания, тихий запуск программ и CLI с аргументами, профили приложений и слой CapsLock. По умолчанию отключён."
+      },
+      "desktop_pet": {
+        "name": "Питомец на рабочем столе",
+        "description": "При наборе текста медведь поочерёдно стучит лапами по клавишам, не показывая их названий. Он следит за указателем мыши и реагирует на щелчки."
+      },
+      "mouse_sound": {
+        "name": "Звуки мыши",
+        "description": "При каждом щелчке мыши воспроизводится звук, синтезированный на устройстве."
+      },
+      "keyboard_sound": {
+        "name": "Звуки клавиатуры",
+        "description": "При каждом нажатии клавиши воспроизводится звук, синтезированный на устройстве."
       }
     },
     "title": "Модули и расширения",
@@ -2097,7 +2115,10 @@
     "kw_system_auto": "display monitor layout snapshot schedule wifi wired failover ccd network",
     "kw_perf_guard": "memory commit performance forensics cpu taskbar widget overlay",
     "kw_quick_hide": "quickhide boss key hide window mute suspend scale dnf",
-    "kw_screen_magnifier": "magnifier zoom middle mouse lens"
+    "kw_screen_magnifier": "magnifier zoom middle mouse lens",
+    "kw_desktop_pet": "рабочий стол питомец белый медведь перетаскивание лапы клавиатура мышь размер масштаб",
+    "kw_mouse_sound": "мышь кнопка щелчок клик звук громкость",
+    "kw_keyboard_sound": "клавиатура клавиши нажатие набор печать звук громкость"
   },
   "onboarding": {
     "welcomeTitle": "Добро пожаловать в EisbarTools",
@@ -5210,6 +5231,12 @@
     "qhCtxRestoreNow": "Restore This Item",
     "qhScaleModalTitle": "Window Scale Ratio",
     "qhCancelBtn": "Cancel",
-    "qhApplyScaleBtn": "Apply & Save"
+    "qhApplyScaleBtn": "Apply & Save",
+    "petEnableLabel": "Показывать питомца на рабочем столе",
+    "petScale": "Масштаб питомца",
+    "mouseSoundEnableLabel": "Включить звуки мыши",
+    "mouseVolume": "Громкость мыши",
+    "keyboardSoundEnableLabel": "Включить звуки клавиатуры",
+    "keyboardVolume": "Громкость клавиатуры"
   }
 }

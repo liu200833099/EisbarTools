@@ -2634,6 +2634,9 @@ void initializeSubsystems(HWND hwnd, bool preloadSettings) {
     tools3000::ui::SpotlightOverlay::instance().initialize(GetModuleHandleW(nullptr));
     tools3000::core::KeyboardHook::instance().setKeyboardActivityCallback([](DWORD vk, WPARAM wp) {
         tools3000::ui::SpotlightOverlay::instance().onKeyboardEvent(vk, wp);
+        if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
+            tools3000::omni::OmniSuiteHost::instance().onInputActivity(wp);
+        }
     });
     // 将「光标聚光灯聚焦」正式纳入 HotkeyManager 单一事实源（支持任意快捷键与 Double+Ctrl/Alt/Shift，展示在快捷键总览）
     {
@@ -4348,7 +4351,7 @@ void initializeSubsystems(HWND hwnd, bool preloadSettings) {
             }
         });
     });
-    // 10.5 初始化 OmniSuite 一体化融合子系统（BatteryHub / SystemAuto / PerfGuard / QuickHide / Magnifier）
+    // 10.5 初始化 OmniSuite 一体化融合子系统（含桌宠与键鼠音效）
     {
         auto cfgPath = tools3000::core::ConfigManager::instance().configFilePath();
         auto omniDataDir = cfgPath.empty()

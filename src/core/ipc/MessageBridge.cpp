@@ -2798,7 +2798,8 @@ void MessageBridge::registerBuiltinHandlers() {
         const bool enabled = params["enabled"].get<bool>();
 
         if (id == "battery_hub" || id == "system_auto" || id == "perf_guard" ||
-            id == "quick_hide" || id == "screen_magnifier") {
+            id == "quick_hide" || id == "screen_magnifier" || id == "desktop_pet" ||
+            id == "mouse_sound" || id == "keyboard_sound") {
             if (MessageBridge::instance().hasHandler("omni.setModuleEnabled")) {
                 auto res = MessageBridge::instance().invokeHandler("omni.setModuleEnabled", {
                     {"id", id},

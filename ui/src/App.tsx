@@ -75,6 +75,7 @@ const SystemAutoPage = lazy(() => import('./pages/SystemAutoPage').then((module)
 const PerfGuardPage = lazy(() => import('./pages/PerfGuardPage').then((module) => ({ default: module.PerfGuardPage })));
 const QuickHidePage = lazy(() => import('./pages/QuickHidePage').then((module) => ({ default: module.QuickHidePage })));
 const ScreenMagnifierPage = lazy(() => import('./pages/ScreenMagnifierPage').then((module) => ({ default: module.ScreenMagnifierPage })));
+const InputFeedbackPage = lazy(() => import('./pages/InputFeedbackPage').then((module) => ({ default: module.InputFeedbackPage })));
 const FeedbackModal = lazy(() => import('./components/FeedbackModal').then((module) => ({ default: module.FeedbackModal })));
 const WhatsNewModal = lazy(() => import('./components/WhatsNewModal').then((module) => ({ default: module.WhatsNewModal })));
 
@@ -727,6 +728,9 @@ function App() {
       case 'perf_guard':      return <PerfGuardPage />;
       case 'quick_hide':      return <QuickHidePage />;
       case 'screen_magnifier': return <ScreenMagnifierPage />;
+      case 'desktop_pet':     return <InputFeedbackPage plugin="desktop_pet" />;
+      case 'mouse_sound':     return <InputFeedbackPage plugin="mouse_sound" />;
+      case 'keyboard_sound':  return <InputFeedbackPage plugin="keyboard_sound" />;
       case 'plugins':         return <PluginsPage initialPlugins={plugins} onNavigate={handleNavSelect} />;
       case 'hotkeys':         return <HotkeysPage />;
       case 'general':         return <GeneralPage onNavigate={handleNavSelect} onOpenOnboarding={() => setShowOnboarding(true)} />;

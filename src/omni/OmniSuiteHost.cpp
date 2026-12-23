@@ -3,6 +3,7 @@
 #include "core/config/ConfigManager.h"
 #include "core/events/MainThreadDispatcher.h"
 #include "core/hotkey/HotkeyManager.h"
+#include "core/hotkey/MouseHook.h"
 #include "core/ipc/MessageBridge.h"
 #include "core/logger/Logger.h"
 #include "core/utils/WinUtils.h"
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 
 namespace tools3000::omni {
 
@@ -371,6 +373,9 @@ void OmniSuiteHost::ensureColdStartAndMigrateOnce(const std::filesystem::path& d
         "/omni/quickHide/enabled",
         "/plugins/screen_magnifier/enabled",
         "/omni/magnifier/enabled",
+        "/plugins/desktop_pet/enabled",
+        "/plugins/mouse_sound/enabled",
+        "/plugins/keyboard_sound/enabled",
     };
     for (const char* k : disabledPluginKeys) {
         cfg.set<bool>(k, false);
@@ -506,6 +511,7 @@ void OmniSuiteHost::initialize(HWND messageHwnd, HINSTANCE hInstance, const std:
 void OmniSuiteHost::shutdown() {
     if (!m_initialized.exchange(false)) return;
     m_shuttingDown.store(true);
+    tools3000::core::MouseHook::instance().setFeedbackCallback(nullptr);
 
     stopBatteryWorker();
     m_multiTray.shutdown();
@@ -521,6 +527,8 @@ void OmniSuiteHost::shutdown() {
     m_quickHide.reset();
 
     m_magnifier.shutdown();
+    m_pet.hide();
+    m_sounds.configure(0, 0);
     LOG_INFO("[OmniSuite] Integrated subsystems shutdown complete");
 }
 
@@ -552,6 +560,34 @@ bool OmniSuiteHost::handleWindowMessage(HWND /*hwnd*/, UINT msg, WPARAM wp, LPAR
     return false;
 }
 
+void OmniSuiteHost::onInputActivity(WPARAM wp) noexcept {
+    if (!m_initialized.load(std::memory_order_relaxed)) return;
+    const bool pet = m_petEnabled.load(std::memory_order_relaxed);
+    if (wp == WM_MOUSEMOVE) {
+        if (!pet) return;
+        // Don't queue a task for every report from a high polling rate mouse.
+        static thread_local ULONGLONG lastMove = 0;
+        const auto now = GetTickCount64();
+        if (now - lastMove < 40) return;
+        lastMove = now;
+        MainThreadDispatcher::instance().postDeferred([this]() {
+            if (!m_shuttingDown.load()) m_pet.onMouseMove();
+        });
+        return;
+    }
+    const bool key = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
+    const bool click = wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN ||
+                       wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN;
+    if ((key && (pet || m_keyboardSoundEnabled.load())) || (click && (pet || m_mouseSoundEnabled.load()))) {
+        MainThreadDispatcher::instance().postDeferred([this, key]() {
+            if (m_shuttingDown.load()) return;
+            if (key) m_pet.onKey();
+            else m_pet.onMouseClick();
+            m_sounds.play(key);
+        });
+    }
+}
+
 void OmniSuiteHost::onLowLevelMouseEvent(WPARAM wp) noexcept {
     if (!m_magnifierEnabled.load(std::memory_order_relaxed) || !m_initialized.load(std::memory_order_relaxed)) {
         return;
@@ -575,6 +611,9 @@ bool OmniSuiteHost::isModuleEnabled(const std::string& moduleId) const {
     if (moduleId == "perf_guard") return m_perfEnabled.load();
     if (moduleId == "quick_hide") return m_quickHideEnabled.load();
     if (moduleId == "screen_magnifier") return m_magnifierEnabled.load();
+    if (moduleId == "desktop_pet") return m_petEnabled.load();
+    if (moduleId == "mouse_sound") return m_mouseSoundEnabled.load();
+    if (moduleId == "keyboard_sound") return m_keyboardSoundEnabled.load();
     return false;
 }
 
@@ -606,6 +645,11 @@ bool OmniSuiteHost::setModuleEnabled(const std::string& moduleId, bool enabled) 
         cfg.set("/omni/quickHide/enabled", enabled);
         m_quickHideEnabled.store(enabled);
         applyQuickHideState();
+        return true;
+    }
+    if (moduleId == "desktop_pet" || moduleId == "mouse_sound" || moduleId == "keyboard_sound") {
+        if (!cfg.set("/plugins/" + moduleId + "/enabled", enabled)) return false;
+        applyFeedbackState();
         return true;
     }
     if (moduleId == "screen_magnifier") {
@@ -646,7 +690,10 @@ json OmniSuiteHost::buildBuiltinModuleStatuses() const {
         makeItem("quick_hide", "QuickHide 老板键隐匿", m_quickHideEnabled.load(),
                  {"window-hide", "audio-mute", "proportional-scale"}),
         makeItem("screen_magnifier", "中键屏幕放大镜", m_magnifierEnabled.load(),
-                 {"magnification-lens", "middle-click-zoom"})
+                 {"magnification-lens", "middle-click-zoom"}),
+        makeItem("desktop_pet", "桌面宠物", m_petEnabled.load(), {"desktop-pet"}),
+        makeItem("mouse_sound", "鼠标音效", m_mouseSoundEnabled.load(), {"mouse-sound"}),
+        makeItem("keyboard_sound", "键盘音效", m_keyboardSoundEnabled.load(), {"keyboard-sound"})
     });
 }
 
@@ -711,6 +758,38 @@ void OmniSuiteHost::loadConfigsAndApply() {
     applyPerfGuardState();
     applyQuickHideState();
     applyMagnifierState();
+    applyFeedbackState();
+}
+
+json OmniSuiteHost::feedbackState() const {
+    auto& cfg = ConfigManager::instance();
+    return {
+        {"desktop_pet", m_petEnabled.load()},
+        {"mouse_sound", m_mouseSoundEnabled.load()},
+        {"keyboard_sound", m_keyboardSoundEnabled.load()},
+        {"petScale", std::clamp(cfg.get<int>("/omni/feedback/petScale", 100), 50, 200)},
+        {"mouseVolume", std::clamp(cfg.get<int>("/omni/feedback/mouseVolume", 50), 0, 100)},
+        {"keyboardVolume", std::clamp(cfg.get<int>("/omni/feedback/keyboardVolume", 50), 0, 100)}
+    };
+}
+
+void OmniSuiteHost::applyFeedbackState() {
+    auto& cfg = ConfigManager::instance();
+    m_petEnabled.store(cfg.get<bool>("/plugins/desktop_pet/enabled", false));
+    m_mouseSoundEnabled.store(cfg.get<bool>("/plugins/mouse_sound/enabled", false));
+    m_keyboardSoundEnabled.store(cfg.get<bool>("/plugins/keyboard_sound/enabled", false));
+    tools3000::core::MouseHook::instance().setFeedbackCallback(
+        (m_petEnabled.load() || m_mouseSoundEnabled.load())
+            ? +[](WPARAM message) noexcept { OmniSuiteHost::instance().onInputActivity(message); }
+            : nullptr);
+    MainThreadDispatcher::instance().post([this]() {
+        if (m_shuttingDown.load()) return;
+        const auto state = feedbackState();
+        if (m_petEnabled.load()) m_pet.show(state.at("petScale").get<int>());
+        else m_pet.hide();
+        m_sounds.configure(m_keyboardSoundEnabled.load() ? state.at("keyboardVolume").get<int>() : 0,
+                           m_mouseSoundEnabled.load() ? state.at("mouseVolume").get<int>() : 0);
+    });
 }
 
 // ── BatteryHub 子系统 ────────────────────────────────────────────────────────
@@ -1335,7 +1414,7 @@ void OmniSuiteHost::applyMagnifierState() {
 void OmniSuiteHost::registerRpcHandlers() {
     auto& bridge = MessageBridge::instance();
 
-    // 0. 供功能模块页无缝并入 5 大融合模块与热开关
+    // 0. 供功能模块页列出融合模块与热开关
     bridge.registerHostHandler("omni.listModules", [this](const json&) {
         return buildBuiltinModuleStatuses();
     });
@@ -1347,6 +1426,30 @@ void OmniSuiteHost::registerRpcHandlers() {
             MessageBridge::instance().pushEvent("plugins:changed", {{"id", id}, {"enabled", enabled}});
         }
         return json{{"success", ok}, {"restartRequired", false}};
+    });
+
+    bridge.registerHostHandler("omni.feedback.getState", [this](const json&) {
+        return feedbackState();
+    });
+    bridge.registerHostHandler("omni.feedback.setSettings", [this](const json& p) {
+        json patch;
+        for (const char* id : {"desktop_pet", "mouse_sound", "keyboard_sound"}) {
+            if (p.contains(id)) patch["plugins"][id]["enabled"] = p.at(id).get<bool>();
+        }
+        for (const char* field : {"petScale", "mouseVolume", "keyboardVolume"}) {
+            if (!p.contains(field) || !p.at(field).is_number_integer()) continue;
+            const bool scale = std::string_view(field) == "petScale";
+            patch["omni"]["feedback"][field] = std::clamp(p.at(field).get<int>(), scale ? 50 : 0, scale ? 200 : 100);
+        }
+        if (!patch.empty() && ConfigManager::instance().mergePatch(patch, "/omni/feedback")) {
+            applyFeedbackState();
+            if (patch.contains("plugins")) {
+                for (const auto& [id, settings] : patch.at("plugins").items()) {
+                    MessageBridge::instance().pushEvent("plugins:changed", {{"id", id}, {"enabled", settings.at("enabled")}});
+                }
+            }
+        }
+        return feedbackState();
     });
 
     // 1. Flyout 总控摘要

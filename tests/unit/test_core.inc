@@ -2909,6 +2909,35 @@ TEST(CoreMouseHookTest, InstallAndCallbacks) {
     mouseHook.uninstall();
 }
 
+TEST(CoreMouseHookTest, FeedbackIgnoresGesturePauseButRespectsFullscreen) {
+    StatsDataRootSandbox sandbox;
+    auto& hook = tools3000::core::MouseHook::instance();
+    const bool paused = hook.isPaused();
+    const bool fullscreen = hook.isFullscreenSuspended();
+    static std::atomic<WPARAM> observed{0};
+    observed.store(0);
+    hook.setPaused(true);
+    hook.setFullscreenSuspended(false);
+    hook.setFeedbackCallback([](WPARAM message) noexcept { observed.store(message); });
+    MSLLHOOKSTRUCT data{};
+    for (WPARAM message : {WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN}) {
+        hook.injectRawEventForTesting(HC_ACTION, message, data);
+        EXPECT_EQ(observed.exchange(0), message);
+    }
+    hook.injectRawEventForTesting(HC_ACTION, WM_LBUTTONUP, data);
+    hook.injectRawEventForTesting(HC_ACTION, WM_MOUSEWHEEL, data);
+    EXPECT_EQ(observed.load(), 0u);
+    hook.setFullscreenSuspended(true);
+    hook.injectRawEventForTesting(HC_ACTION, WM_LBUTTONDOWN, data);
+    EXPECT_EQ(observed.load(), 0u);
+    hook.setFeedbackCallback(nullptr);
+    hook.setFullscreenSuspended(false);
+    hook.injectRawEventForTesting(HC_ACTION, WM_MOUSEMOVE, data);
+    EXPECT_EQ(observed.load(), 0u);
+    hook.setFullscreenSuspended(fullscreen);
+    hook.setPaused(paused);
+}
+
 // 鼠标统计（今日点击 / 今日移动距离）必须由核心钩子独立采集：
 // 不依赖手势插件是否装上了拦截器，也不受「手势暂停」与「全屏让位」影响，
 // 否则统计页的点击数/移动距离会静默归零。

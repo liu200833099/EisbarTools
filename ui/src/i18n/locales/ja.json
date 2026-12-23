@@ -64,7 +64,10 @@
     "system_auto": "Display & Network",
     "perf_guard": "Memory Forensics",
     "quick_hide": "QuickHide Boss Key",
-    "screen_magnifier": "Screen Magnifier"
+    "screen_magnifier": "Screen Magnifier",
+    "desktop_pet": "デスクトップペット",
+    "mouse_sound": "マウスの効果音",
+    "keyboard_sound": "キーボードの効果音"
   },
   "navSubtitle": {
     "stats": "キーボード入力とマウス操作の利用アクティビティ",
@@ -97,7 +100,10 @@
     "system_auto": "Scheduled multi-monitor CCD snapshots with LUID remapping & wired-drop WiFi auto-failover",
     "perf_guard": "Commit-memory exhaustion forensics, daily CSV history & non-activating taskbar performance bar",
     "quick_hide": "QuickHide per-process window hide (with DNF_WND_CHAT), WASAPI session mute/suspend & proportional scaling",
-    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch"
+    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch",
+    "desktop_pet": "シロクマをデスクトップの好きな位置にドラッグして、大きさを調整できます",
+    "mouse_sound": "マウスのクリック音量を個別に調整できます",
+    "keyboard_sound": "キーボードの打鍵音量を個別に調整できます"
   },
   "extension": {
     "statusRunning": "稼働中",
@@ -583,6 +589,18 @@
       "keyboard_remapper": {
         "name": "キーボードリマップ",
         "description": "Rust 製統合キーボードリマップエンジン。単キー置換、ショートカット変換、コンソール非表示での外部プログラム/CLI起動、アプリ別プロファイルと CapsLock レイヤーに対応。初期無効・ゼロフック。"
+      },
+      "desktop_pet": {
+        "name": "デスクトップペット",
+        "description": "入力に合わせてシロクマが左右の前足で交互にキーをたたきます。キー名は表示しません。マウスの動きを追い、クリックにも反応します。"
+      },
+      "mouse_sound": {
+        "name": "マウスの効果音",
+        "description": "クリックするたびに、端末上で合成したクリック音を再生します。"
+      },
+      "keyboard_sound": {
+        "name": "キーボードの効果音",
+        "description": "キーを押すたびに、端末上で合成した打鍵音を再生します。"
       }
     },
     "title": "モジュール＆拡張プラグイン",
@@ -2097,7 +2115,10 @@
     "kw_system_auto": "display monitor layout snapshot schedule wifi wired failover ccd network",
     "kw_perf_guard": "memory commit performance forensics cpu taskbar widget overlay",
     "kw_quick_hide": "quickhide boss key hide window mute suspend scale dnf",
-    "kw_screen_magnifier": "magnifier zoom middle mouse lens"
+    "kw_screen_magnifier": "magnifier zoom middle mouse lens",
+    "kw_desktop_pet": "デスクトップ ペット シロクマ ホッキョクグマ ドラッグ キーボード マウス 大きさ 拡大 縮小",
+    "kw_mouse_sound": "マウス クリック ボタン 効果音 サウンド 音量",
+    "kw_keyboard_sound": "キーボード タイピング 打鍵 キー入力 効果音 サウンド 音量"
   },
   "onboarding": {
     "welcomeTitle": "EisbarTools へようこそ",
@@ -5210,6 +5231,12 @@
     "qhCtxRestoreNow": "Restore This Item",
     "qhScaleModalTitle": "Window Scale Ratio",
     "qhCancelBtn": "Cancel",
-    "qhApplyScaleBtn": "Apply & Save"
+    "qhApplyScaleBtn": "Apply & Save",
+    "petEnableLabel": "デスクトップペットを有効にする",
+    "petScale": "ペットの表示倍率",
+    "mouseSoundEnableLabel": "マウスの効果音を有効にする",
+    "mouseVolume": "クリック音の音量",
+    "keyboardSoundEnableLabel": "キーボードの効果音を有効にする",
+    "keyboardVolume": "打鍵音の音量"
   }
 }
