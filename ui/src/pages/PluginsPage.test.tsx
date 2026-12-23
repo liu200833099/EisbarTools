@@ -173,6 +173,14 @@ describe('PluginsPage', () => {
     // 刻意打乱后端返回顺序，验证排序严格遵循 APP_ROUTES 单一事实源
     const shuffledIds = [
       'picasa_viewer',
+      'keyboard_sound',
+      'screen_magnifier',
+      'battery_hub',
+      'mouse_sound',
+      'quick_hide',
+      'desktop_pet',
+      'system_auto',
+      'perf_guard',
       'keyboard_remapper',
       'spotlight',
       'file_locksmith',
@@ -224,7 +232,7 @@ describe('PluginsPage', () => {
     cleanup();
 
     // 2. 中途关闭任意子集模块后，剩余启用项在左右两侧均保持完全一致的相对顺序
-    const disabledSet = new Set(['clipboard', 'dialog_enhancer', 'keycast']);
+    const disabledSet = new Set(['clipboard', 'dialog_enhancer', 'keycast', 'mouse_sound']);
     const partialPlugins = shuffledIds.map((id) => makePlugin(id, !disabledSet.has(normalizeBuiltinPluginId(id))));
     const partialActiveSet = new Set(partialPlugins.filter((p) => p.enabled).map((p) => p.id));
     bridgeSpy.mockImplementation(async (method: string) => {
@@ -260,7 +268,7 @@ describe('PluginsPage', () => {
     expect(partialCardIds).toEqual([...BUILTIN_PLUGIN_ORDER]);
     expect(partialSidebarPluginOrder).toEqual(partialEnabledCards);
 
-    // 3. 强锁定 MECE 推荐四域单一事实源序：侧边栏 / 功能模块 / 托盘 100% 同序
+    // 3. 侧边栏和功能模块同序；设备与系统模块不提供独立托盘开关。
     expect([...BUILTIN_PLUGIN_ORDER]).toEqual([
       'capture',
       'clipboard',
@@ -275,12 +283,20 @@ describe('PluginsPage', () => {
       'keycast',
       'spotlight',
       'remote_boost',
+      'battery_hub',
+      'system_auto',
+      'perf_guard',
+      'quick_hide',
+      'screen_magnifier',
+      'desktop_pet',
+      'mouse_sound',
+      'keyboard_sound',
     ]);
     const trayPluginOrder = [...TRAY_CONTROL_REGISTRY]
       .sort((a, b) => a.order - b.order)
       .map((item) => normalizeBuiltinPluginId(item.pluginId));
     expect(trayPluginOrder).toEqual(
-      PLUGIN_DOMAIN_GROUPS.flatMap((group) =>
+      PLUGIN_DOMAIN_GROUPS.filter((group) => group.id !== 'device_system').flatMap((group) =>
         group.pluginIds.map((id) => normalizeBuiltinPluginId(id)),
       ).filter((id) => id !== 'picasa_viewer'),
     );

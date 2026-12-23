@@ -64,7 +64,10 @@
     "system_auto": "Display & Network",
     "perf_guard": "Memory Forensics",
     "quick_hide": "QuickHide Boss Key",
-    "screen_magnifier": "Screen Magnifier"
+    "screen_magnifier": "Screen Magnifier",
+    "desktop_pet": "Masaüstü dostu",
+    "mouse_sound": "Fare sesleri",
+    "keyboard_sound": "Klavye sesleri"
   },
   "navSubtitle": {
     "stats": "Tuş vuruşları ve fare kullanım etkinliği",
@@ -97,7 +100,10 @@
     "system_auto": "Scheduled multi-monitor CCD snapshots with LUID remapping & wired-drop WiFi auto-failover",
     "perf_guard": "Commit-memory exhaustion forensics, daily CSV history & non-activating taskbar performance bar",
     "quick_hide": "QuickHide per-process window hide (with DNF_WND_CHAT), WASAPI session mute/suspend & proportional scaling",
-    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch"
+    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch",
+    "desktop_pet": "Kutup ayısını masaüstünde istediğiniz yere sürükleyin ve boyutunu ayarlayın",
+    "mouse_sound": "Fare tıklamalarının ses düzeyini ayrı olarak ayarlayın",
+    "keyboard_sound": "Tuş seslerinin düzeyini ayrı olarak ayarlayın"
   },
   "extension": {
     "statusRunning": "Çalışıyor",
@@ -583,6 +589,18 @@
       "keyboard_remapper": {
         "name": "Klavye Yeniden Eşleyici",
         "description": "Tek tuş eşleme, kısayol eşleme, bağımsız değişkenli sessiz CLI/program başlatıcı ve genel veya uygulama başına isteğe bağlı CapsLock gezinme katmanı destekleyen birleşik Rust klavye yeniden eşleme motoru. Sıfır kanca ile varsayılan olarak KAPALI."
+      },
+      "desktop_pet": {
+        "name": "Masaüstü dostu",
+        "description": "Siz yazarken ayı, tuş adlarını göstermeden patileriyle sırayla tuşlara vurur. Fare işaretçisini takip eder ve tıklamalara tepki verir."
+      },
+      "mouse_sound": {
+        "name": "Fare sesleri",
+        "description": "Her fare tıklamasında cihazda sentezlenen bir ses çalar."
+      },
+      "keyboard_sound": {
+        "name": "Klavye sesleri",
+        "description": "Her tuşa basıldığında cihazda sentezlenen bir ses çalar."
       }
     },
     "title": "Eklentiler ve Uzantılar",
@@ -2097,7 +2115,10 @@
     "kw_system_auto": "display monitor layout snapshot schedule wifi wired failover ccd network",
     "kw_perf_guard": "memory commit performance forensics cpu taskbar widget overlay",
     "kw_quick_hide": "quickhide boss key hide window mute suspend scale dnf",
-    "kw_screen_magnifier": "magnifier zoom middle mouse lens"
+    "kw_screen_magnifier": "magnifier zoom middle mouse lens",
+    "kw_desktop_pet": "masaüstü evcil hayvan kutup ayısı sürükle pati klavye fare boyut ölçek",
+    "kw_mouse_sound": "fare düğme tıklama ses efekt ses düzeyi",
+    "kw_keyboard_sound": "klavye tuş yazma ses efekt ses düzeyi"
   },
   "onboarding": {
     "welcomeTitle": "EisbarTools'e Hoş Geldiniz",
@@ -5210,6 +5231,12 @@
     "qhCtxRestoreNow": "Restore This Item",
     "qhScaleModalTitle": "Window Scale Ratio",
     "qhCancelBtn": "Cancel",
-    "qhApplyScaleBtn": "Apply & Save"
+    "qhApplyScaleBtn": "Apply & Save",
+    "petEnableLabel": "Masaüstü dostunu etkinleştir",
+    "petScale": "Kutup ayısının boyutu",
+    "mouseSoundEnableLabel": "Fare seslerini etkinleştir",
+    "mouseVolume": "Fare ses düzeyi",
+    "keyboardSoundEnableLabel": "Klavye seslerini etkinleştir",
+    "keyboardVolume": "Klavye ses düzeyi"
   }
 }

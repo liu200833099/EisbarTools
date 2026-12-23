@@ -64,7 +64,10 @@
     "perf_guard": "内存取证",
     "quick_hide": "老板键隐匿",
     "screen_magnifier": "屏幕放大镜",
-    "hotkeys": "快捷键一览"
+    "hotkeys": "快捷键一览",
+    "desktop_pet": "桌面宠物",
+    "mouse_sound": "鼠标音效",
+    "keyboard_sound": "键盘音效"
   },
   "navSubtitle": {
     "stats": "按键和鼠标活动使用统计",
@@ -97,7 +100,10 @@
     "perf_guard": "提交内存耗尽自动抓 Top 进程取证、每日 CSV 历史与任务栏左端不抢焦点性能条",
     "quick_hide": "QuickHide 按进程一键秒藏（内置 DNF_WND_CHAT）、自动会话静音/暂停与等比缩放挂机",
     "screen_magnifier": "按住鼠标中键实时局部放大，接入统一底层鼠标分发链零冲突",
-    "hotkeys": "统一查看、自定义快捷键、检测冲突与设置排除应用"
+    "hotkeys": "统一查看、自定义快捷键、检测冲突与设置排除应用",
+    "desktop_pet": "把北极熊拖到桌面上喜欢的位置，调整它的大小",
+    "mouse_sound": "单独调节鼠标点击音量",
+    "keyboard_sound": "单独调节键盘敲击音量"
   },
   "extension": {
     "statusRunning": "运行中",
@@ -583,6 +589,18 @@
       "keyboard_remapper": {
         "name": "键盘映射",
         "description": "基于 Rust 的统一键盘映射引擎：支持单键改键、快捷键改快捷键、无黑框带参启动命令行/外部程序，以及可选的 CapsLock 引导层与分应用独立配置。默认关闭，关闭时零钩子零占用。"
+      },
+      "desktop_pet": {
+        "name": "桌面宠物",
+        "description": "打字时，北极熊会用两只爪子交替拍键，不显示键名。它还会跟随鼠标移动，对点击作出反应。"
+      },
+      "mouse_sound": {
+        "name": "鼠标音效",
+        "description": "点击鼠标时，播放本地合成的点击声。"
+      },
+      "keyboard_sound": {
+        "name": "键盘音效",
+        "description": "按下键盘按键时，播放本地合成的敲击声。"
       }
     },
     "title": "功能模块与扩展插件",
@@ -2097,7 +2115,10 @@
     "kw_system_auto": "显示器 多屏 快照 定时 切屏 wifi 有线 断网 display ccd network",
     "kw_perf_guard": "内存 提交内存 性能 悬浮窗 取证 cpu commit perf taskbar",
     "kw_quick_hide": "老板键 隐藏 隐匿 静音 缩放 dnf quickhide boss key mute",
-    "kw_screen_magnifier": "放大镜 中键 局部放大 magnifier zoom"
+    "kw_screen_magnifier": "放大镜 中键 局部放大 magnifier zoom",
+    "kw_desktop_pet": "桌宠 北极熊 拖动 拍键 键盘 鼠标 大小 缩放 desktop pet polar bear",
+    "kw_mouse_sound": "鼠标 点击 按键声 音效 声音 音量 mouse click sound volume",
+    "kw_keyboard_sound": "键盘 打字 敲击 按键声 音效 声音 音量 keyboard typing sound volume"
   },
   "onboarding": {
     "welcomeTitle": "欢迎使用 EisbarTools",
@@ -5210,6 +5231,12 @@
     "qhCtxRestoreNow": "立即还原此项",
     "qhScaleModalTitle": "设置窗口缩放比例",
     "qhCancelBtn": "取消",
-    "qhApplyScaleBtn": "应用并保存"
+    "qhApplyScaleBtn": "应用并保存",
+    "petEnableLabel": "启用桌面宠物",
+    "petScale": "桌宠缩放",
+    "mouseSoundEnableLabel": "启用鼠标音效",
+    "mouseVolume": "鼠标音量",
+    "keyboardSoundEnableLabel": "启用键盘音效",
+    "keyboardVolume": "键盘音量"
   }
 }

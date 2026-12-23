@@ -64,7 +64,10 @@
     "perf_guard": "Memory Forensics",
     "quick_hide": "QuickHide Boss Key",
     "screen_magnifier": "Screen Magnifier",
-    "hotkeys": "Shortcuts"
+    "hotkeys": "Shortcuts",
+    "desktop_pet": "Desktop Pet",
+    "mouse_sound": "Mouse Sounds",
+    "keyboard_sound": "Keyboard Sounds"
   },
   "navSubtitle": {
     "stats": "Keystrokes and mouse usage activity",
@@ -97,7 +100,10 @@
     "perf_guard": "Commit-memory exhaustion forensics, daily CSV history & non-activating taskbar performance bar",
     "quick_hide": "QuickHide per-process window hide (with DNF_WND_CHAT), WASAPI session mute/suspend & proportional scaling",
     "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch",
-    "hotkeys": "Review, customize shortcuts, check conflicts, and exclude specific apps in one place"
+    "hotkeys": "Review, customize shortcuts, check conflicts, and exclude specific apps in one place",
+    "desktop_pet": "Drag the polar bear anywhere on your desktop and adjust its size",
+    "mouse_sound": "Adjust the volume of mouse clicks independently",
+    "keyboard_sound": "Adjust the volume of keystrokes independently"
   },
   "extension": {
     "statusRunning": "Running",
@@ -583,6 +589,18 @@
       "keyboard_remapper": {
         "name": "Keyboard Remapper",
         "description": "Unified Rust keyboard remapping engine supporting single-key remaps, shortcut remaps, silent CLI/program launcher with arguments, and an optional CapsLock navigation layer globally or per app. Default OFF with zero hooks."
+      },
+      "desktop_pet": {
+        "name": "Desktop Pet",
+        "description": "The bear taps with alternating paws as you type, without showing key names. It follows the pointer and reacts to clicks."
+      },
+      "mouse_sound": {
+        "name": "Mouse Sounds",
+        "description": "Play a locally synthesized sound for each mouse click."
+      },
+      "keyboard_sound": {
+        "name": "Keyboard Sounds",
+        "description": "Play a locally synthesized sound with each keystroke."
       }
     },
     "title": "Plugins & Extensions",
@@ -2097,7 +2115,10 @@
     "kw_system_auto": "display monitor layout snapshot schedule wifi wired failover ccd network",
     "kw_perf_guard": "memory commit performance forensics cpu taskbar widget overlay",
     "kw_quick_hide": "quickhide boss key hide window mute suspend scale dnf",
-    "kw_screen_magnifier": "magnifier zoom middle mouse lens"
+    "kw_screen_magnifier": "magnifier zoom middle mouse lens",
+    "kw_desktop_pet": "desktop pet polar bear drag paws keyboard mouse size scale",
+    "kw_mouse_sound": "mouse button click sound audio volume",
+    "kw_keyboard_sound": "keyboard typing key press keystroke sound audio volume"
   },
   "onboarding": {
     "welcomeTitle": "Welcome to EisbarTools",
@@ -5210,6 +5231,12 @@
     "qhCtxRestoreNow": "Restore This Item",
     "qhScaleModalTitle": "Window Scale Ratio",
     "qhCancelBtn": "Cancel",
-    "qhApplyScaleBtn": "Apply & Save"
+    "qhApplyScaleBtn": "Apply & Save",
+    "petEnableLabel": "Enable desktop pet",
+    "petScale": "Pet scale",
+    "mouseSoundEnableLabel": "Enable mouse sounds",
+    "mouseVolume": "Mouse volume",
+    "keyboardSoundEnableLabel": "Enable keyboard sounds",
+    "keyboardVolume": "Keyboard volume"
   }
 }
