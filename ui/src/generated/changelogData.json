@@ -1,8 +1,50 @@
 {
   "schemaVersion": 2,
-  "totalKnownReleases": 1,
-  "bundledCount": 1,
+  "totalKnownReleases": 2,
+  "bundledCount": 2,
   "releases": [
+    {
+      "version": "1.0.1",
+      "tag": "v1.0.1",
+      "kind": "patch",
+      "publishedAt": "2026-12-29T14:03:58.143Z",
+      "zh": {
+        "summary": "修复多显卡电脑手动切换布局时的 0x57 错误和定时布局失效，更新黄色扳手图标。",
+        "counts": {
+          "feature": 0,
+          "improvement": 1,
+          "fix": 0,
+          "total": 1
+        },
+        "sections": [
+          {
+            "title": "更新要点",
+            "category": "improvement",
+            "items": [
+              "**功能优化与修复**：修复多显卡电脑手动切换布局时的 0x57 错误和定时布局失效，更新黄色扳手图标。"
+            ]
+          }
+        ]
+      },
+      "en": {
+        "summary": "修复多显卡电脑手动切换布局时的 0x57 错误和定时布局失效，更新黄色扳手图标。",
+        "counts": {
+          "feature": 0,
+          "improvement": 1,
+          "fix": 0,
+          "total": 1
+        },
+        "sections": [
+          {
+            "title": "Highlights",
+            "category": "improvement",
+            "items": [
+              "**Improvements & Fixes**: 修复多显卡电脑手动切换布局时的 0x57 错误和定时布局失效，更新黄色扳手图标。"
+            ]
+          }
+        ]
+      }
+    },
     {
       "version": "1.0.0",
       "tag": "v1.0.0",

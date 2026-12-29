@@ -321,7 +321,7 @@ export const TitleBar: FC<TitleBarProps> = ({
       {/* ── 左侧品牌标识与标题 ────────────────────────────────────── */}
       <div className="titlebar__brand">
         <span className="titlebar__logo">
-          <LogoGlyph size={16} colorVariant />
+          <LogoGlyph size={22} colorVariant />
         </span>
         <span className="titlebar__title">EisbarTools</span>
         {isElevated && (

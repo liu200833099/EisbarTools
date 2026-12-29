@@ -43,15 +43,6 @@
   justify-content: center;
   width: 24px;
   height: 24px;
-  border-radius: 7px;
-  background: var(--icon-tile-bg);
-  border: 1px solid var(--icon-tile-border);
-  box-shadow: var(--icon-tile-shadow);
-  color: var(--text-primary);
-}
-
-.titlebar__logo svg {
-  filter: drop-shadow(0 1px 2px rgba(214, 65, 50, 0.24));
 }
 
 .titlebar__title {

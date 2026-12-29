@@ -20,3 +20,6 @@ This project integrates and builds upon the following open-source projects:
 
 4. **MyTool** (`D:\code\local\mytool`)
    - Role: CCD display layout snapshot & LUID remapping, scheduled weekday switching with non-activating countdown confirm popup, wired-drop WiFi auto-failover, Win11 26300 commit-memory forensic sampling, taskbar performance bar, and middle-click screen magnifier.
+
+5. **@resvg/resvg-js 2.6.2** (https://github.com/thx/resvg-js)
+   - MPL-2.0, used unmodified by the development icon exporter. The application distributes rendered graphics only. No renderer binary is bundled in the app.

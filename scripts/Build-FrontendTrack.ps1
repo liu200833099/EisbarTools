@@ -85,6 +85,9 @@ try {
         Write-Host "[UI] [OK] package-lock.json 依赖树指纹一致，0ms 复用 node_modules / .eslintcache / tsbuildinfo" -ForegroundColor Green
     }
 
+    node (Join-Path $UiDir "scripts/export-brand.mjs")
+    if ($LASTEXITCODE) { throw "Icon export failed" }
+
     # 先生成离线分页更新日志数据分块（<150ms）
     Write-Host "[UI] 执行 npm run gen:changelog (生成离线更新日志数据分块)..." -ForegroundColor Cyan
     npm run gen:changelog

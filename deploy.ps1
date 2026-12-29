@@ -189,6 +189,7 @@ if (Test-Path "ui/package.json") {
         if (Test-Path -LiteralPath $VersionFile) {
             $UiSourceFiles += Get-Item -LiteralPath $VersionFile
         }
+        $UiSourceFiles += Get-Item -LiteralPath (Join-Path $ScriptDir "resources/logo.svg")
         $NewerSources = @($UiSourceFiles | Where-Object { $_.LastWriteTime -gt $DistTime })
         if ($NewerSources.Count -eq 0) {
             $SkipFrontend = $true
@@ -597,16 +598,24 @@ try {
     }
 
     # 确保全套多分辨率 Windows 图标与托盘图标存在，仅当版本/图标/rc 指纹变化或版本生成物重建时才清理 .res 强制重链
-    $IconScript = "$ScriptDir\resources\build_master_production_icons.py"
+    $IconScript = "$ScriptDir\ui\scripts\export-brand.mjs"
+    $MasterIcon = "$ScriptDir\resources\logo.svg"
     $AppIco = "$ScriptDir\resources\app.ico"
     $TrayIco = "$ScriptDir\resources\tray.ico"
     $TrayDarkIco = "$ScriptDir\resources\tray_dark.ico"
     $TrayColorIco = "$ScriptDir\resources\tray_color.ico"
     $AllIconsExist = (Test-Path $AppIco) -and (Test-Path $TrayIco) -and (Test-Path $TrayDarkIco) -and (Test-Path $TrayColorIco)
-    $ScriptNewer = $AllIconsExist -and ((Get-Item $IconScript).LastWriteTime -gt (Get-Item $AppIco).LastWriteTime)
+    $ScriptNewer = $AllIconsExist -and (((Get-Item $IconScript).LastWriteTime -gt (Get-Item $AppIco).LastWriteTime) -or ((Get-Item $MasterIcon).LastWriteTime -gt (Get-Item $AppIco).LastWriteTime))
     if (-not $AllIconsExist -or ($ScriptNewer -and -not ($env:GITHUB_ACTIONS -eq 'true' -or $env:CI -eq 'true'))) {
-        Write-Log "检测到图标未初始化或母版脚本已更新，调用母版管道生成 (resources/build_master_production_icons.py)..."
-        python "$ScriptDir\resources\build_master_production_icons.py" 1
+        # The UI track owns npm ci and exports the icons before TypeScript/Vite.
+        # Wait on stale inputs only. Never race dependency installation.
+        if ($FrontendTrackTask) {
+            $UiSec = Complete-BackgroundPwshTask -Task $FrontendTrackTask
+            $FrontendTrackTask = $null
+        } else {
+            node $IconScript
+            if ($LASTEXITCODE) { throw "Icon export failed" }
+        }
     }
 
     $ResStampPath = Join-Path $BuildDir ".tools3000_res_stamp.sha256"

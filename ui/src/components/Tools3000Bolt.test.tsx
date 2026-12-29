@@ -11,16 +11,11 @@ describe('LogoGlyph & Tools3000Bolt Component', () => {
     expect(svg).toBeTruthy();
     expect(svg?.getAttribute('width')).toBe('24');
     expect(svg?.getAttribute('height')).toBe('24');
-    expect(svg?.getAttribute('viewBox')).toBe('0 0 64 64');
+    expect(svg?.getAttribute('viewBox')).toBe('0 0 100 100');
     expect(svg?.getAttribute('aria-hidden')).toBe('true');
 
-    // All 3 T-ribbon facet paths should exist and use default fill
-    const paths = container.querySelectorAll('path');
-    expect(paths.length).toBe(3);
-    paths.forEach((p) => {
-      expect(p.getAttribute('fill')).toBe('currentColor');
-      expect(p.getAttribute('fill-opacity')).toBeTruthy();
-    });
+    expect(container.querySelectorAll('rect')).toHaveLength(4);
+    expect(container.querySelector('path')?.getAttribute('fill')).toBe('currentColor');
   });
 
   it('supports custom size and theme fill', () => {
@@ -33,19 +28,15 @@ describe('LogoGlyph & Tools3000Bolt Component', () => {
     expect(svg?.classList.contains('brand-logo')).toBe(true);
 
     const paths = container.querySelectorAll('path');
-    expect(paths.length).toBe(3);
+    expect(paths.length).toBe(1);
     paths.forEach((p) => {
       expect(p.getAttribute('fill')).toBe('var(--primary)');
     });
   });
 
-  it('supports colorVariant branding mode with authentic ribbon colors', () => {
-    const { container } = render(<LogoGlyph colorVariant={true} />);
-    const paths = container.querySelectorAll('path');
-    expect(paths.length).toBe(3);
-    expect(paths[0]?.getAttribute('fill')).toBe('#F15B42');
-    expect(paths[1]?.getAttribute('fill')).toBe('#FF8B62');
-    expect(paths[2]?.getAttribute('fill')).toBe('#D64132');
+  it('uses the shared EisbarTools mark in color mode', () => {
+    const { container } = render(<LogoGlyph colorVariant />);
+    expect(container.querySelector('image')?.getAttribute('href')).toBe('./logo.svg');
   });
 
   it('supports themeAdaptive mode with adaptive className and data attributes', () => {
