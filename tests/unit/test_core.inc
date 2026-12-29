@@ -2938,6 +2938,135 @@ TEST(CoreMouseHookTest, FeedbackIgnoresGesturePauseButRespectsFullscreen) {
     hook.setPaused(paused);
 }
 
+namespace {
+class InputFeedbackTest : public ::testing::Test {
+protected:
+    StatsDataRootSandbox sandbox;
+    tools3000::omni::InputFeedback& feedback = tools3000::omni::InputFeedback::instance();
+    ConfigManager& cfg = ConfigManager::instance();
+    MainThreadDispatcher& dispatcher = MainThreadDispatcher::instance();
+    HWND messages = nullptr;
+
+    void SetUp() override {
+        ASSERT_TRUE(cfg.initialize(WinUtils::getConfigDirectory()));
+        messages = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                   nullptr, GetModuleHandleW(nullptr), nullptr);
+        ASSERT_NE(messages, nullptr);
+        dispatcher.initialize(messages);
+    }
+
+    void TearDown() override {
+        MessageBridge::instance().unregisterEventPusher("unit-feedback");
+        feedback.shutdown();
+        feedback.setSuspended(false);
+        dispatcher.shutdown();
+        if (messages) DestroyWindow(messages);
+        cfg.shutdown();
+    }
+
+    bool queuesFeedback(WPARAM message) {
+        MSG msg{};
+        // Manual drain() leaves its posted wake-up in the Win32 queue.
+        while (PeekMessageW(&msg, messages, MainThreadDispatcher::MessageId,
+                            MainThreadDispatcher::MessageId, PM_REMOVE)) dispatcher.drain();
+        feedback.onInputActivity(message);
+        const bool queued = PeekMessageW(&msg, messages, MainThreadDispatcher::MessageId,
+                                         MainThreadDispatcher::MessageId, PM_REMOVE) != FALSE;
+        dispatcher.drain();
+        return queued;
+    }
+};
+} // namespace
+
+TEST_F(InputFeedbackTest, OverlaySuspensionMutesBothInputsWithoutChangingSettings) {
+    // Smart media keeps hotkeys active, but must silence both input feedback paths.
+    const auto scene = FullscreenScene::MediaOrBrowser;
+    EXPECT_FALSE(WinUtils::shouldSuspendHotkeysForScene(scene, FullscreenPolicyMode::Smart));
+    feedback.setSuspended(WinUtils::shouldBypassOverlaysForScene(scene, FullscreenPolicyMode::Smart));
+    ASSERT_TRUE(cfg.mergePatch({
+        {"plugins", {{"keyboard_sound", {{"enabled", true}}}, {"mouse_sound", {{"enabled", true}}}}},
+        {"omni", {{"feedback", {{"keyboardVolume", 0}, {"mouseVolume", 0}}}}}
+    }));
+    feedback.initialize();
+    const auto configured = feedback.state();
+    EXPECT_FALSE(queuesFeedback(WM_KEYDOWN));
+    EXPECT_FALSE(queuesFeedback(WM_LBUTTONDOWN));
+    feedback.setSuspended(false);
+    EXPECT_TRUE(queuesFeedback(WM_KEYDOWN));
+    EXPECT_TRUE(queuesFeedback(WM_LBUTTONDOWN));
+    EXPECT_EQ(feedback.state(), configured);
+    feedback.setSuspended(true);
+    ASSERT_TRUE(cfg.set("/plugins/mouse_sound/enabled", false));
+    feedback.setSuspended(false);
+    EXPECT_TRUE(queuesFeedback(WM_KEYDOWN));
+    EXPECT_FALSE(queuesFeedback(WM_LBUTTONDOWN));
+}
+
+TEST_F(InputFeedbackTest, DesktopPetHidesAndReturnsAtItsPreviousPositionUntilReset) {
+    feedback.initialize();
+    ASSERT_TRUE(cfg.set("/plugins/desktop_pet/enabled", true));
+    HWND pet = nullptr;
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM param) -> BOOL {
+        wchar_t name[64]{};
+        if (!GetClassNameW(hwnd, name, 64) || wcscmp(name, L"EisbarToolsDesktopPet") != 0) return TRUE;
+        *reinterpret_cast<HWND*>(param) = hwnd;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&pet));
+    ASSERT_NE(pet, nullptr);
+    ASSERT_TRUE(IsWindowVisible(pet));
+    RECT moved{};
+    ASSERT_TRUE(GetWindowRect(pet, &moved));
+    ASSERT_TRUE(SetWindowPos(pet, nullptr, moved.left - 10, moved.top - 10, 0, 0,
+                             SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER));
+    ASSERT_TRUE(GetWindowRect(pet, &moved));
+    feedback.onInputActivity(WM_KEYDOWN);
+    feedback.setSuspended(true);
+    dispatcher.drain();
+    EXPECT_FALSE(IsWindowVisible(pet));
+    EXPECT_TRUE(feedback.isEnabled("desktop_pet"));
+    feedback.setSuspended(false);
+    EXPECT_TRUE(IsWindowVisible(pet));
+    RECT restored{};
+    ASSERT_TRUE(GetWindowRect(pet, &restored));
+    EXPECT_TRUE(EqualRect(&moved, &restored));
+    ASSERT_TRUE(cfg.reset());
+    EXPECT_FALSE(IsWindow(pet));
+    EXPECT_FALSE(feedback.isEnabled("desktop_pet"));
+}
+
+TEST_F(InputFeedbackTest, ResetWhileSuspendedCannotReviveFeedbackOnResume) {
+    feedback.setSuspended(true);
+    feedback.initialize();
+    const auto defaults = feedback.state();
+    ASSERT_TRUE(cfg.mergePatch({
+        {"plugins", {{"desktop_pet", {{"enabled", true}}}, {"mouse_sound", {{"enabled", true}}},
+                     {"keyboard_sound", {{"enabled", true}}}}},
+        {"omni", {{"feedback", {{"petScale", 135}, {"mouseVolume", 0}, {"keyboardVolume", 0}}}}}
+    }, "/omni/feedback"));
+    ASSERT_TRUE(feedback.isEnabled("desktop_pet"));
+    nlohmann::json reported;
+    int pluginRefreshes = 0;
+    MessageBridge::instance().registerEventPusher("unit-feedback",
+        [&](const std::string& name, const nlohmann::json& data) {
+            if (name == "plugins:changed") ++pluginRefreshes;
+            if (name == "omni.feedback.changed") reported = data;
+        });
+    // The config.reset bridge method runs on a worker. Apply its notification on the UI thread.
+    bool reset = false;
+    std::thread worker([&] { reset = cfg.reset(); });
+    worker.join();
+    EXPECT_TRUE(reset);
+    EXPECT_TRUE(reported.is_null());
+    dispatcher.drain();
+    MessageBridge::instance().unregisterEventPusher("unit-feedback");
+    EXPECT_EQ(pluginRefreshes, 1);
+    EXPECT_EQ(reported, defaults);
+    EXPECT_EQ(feedback.state(), defaults);
+    feedback.setSuspended(false);
+    EXPECT_FALSE(queuesFeedback(WM_KEYDOWN));
+    EXPECT_FALSE(queuesFeedback(WM_LBUTTONDOWN));
+}
+
 // 鼠标统计（今日点击 / 今日移动距离）必须由核心钩子独立采集：
 // 不依赖手势插件是否装上了拦截器，也不受「手势暂停」与「全屏让位」影响，
 // 否则统计页的点击数/移动距离会静默归零。

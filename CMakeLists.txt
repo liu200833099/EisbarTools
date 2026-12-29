@@ -587,6 +587,11 @@ target_link_libraries(Plugin_DialogEnhancer PRIVATE Tools3000Core
 set_target_properties(Plugin_DialogEnhancer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/plugins")
 
 # ── 4. Tools3000 Host (可执行文件) ─────────────────────────────────────────────
+set(INPUT_FEEDBACK_SOURCES
+    src/omni/DesktopPet.cpp
+    src/omni/InputFeedback.cpp
+    src/omni/InputSounds.cpp
+)
 set(HOST_OTHER_SOURCES
     src/main.cpp
     src/ui/SlintClipboardWindow.cpp
@@ -606,8 +611,7 @@ set(HOST_OTHER_SOURCES
     src/omni/QuickHideEngine.cpp
     src/omni/ScreenMagnifierEngine.cpp
     src/omni/MultiSlotTray.cpp
-    src/omni/DesktopPet.cpp
-    src/omni/InputSounds.cpp
+    ${INPUT_FEEDBACK_SOURCES}
     src/omni/OmniSuiteHost.cpp
     src/Tools3000.rc
     src/Tools3000.manifest
@@ -860,6 +864,7 @@ if(BUILD_TESTING)
         SOURCES
             tests/unit/test_core_suite.cpp
             tests/unit/test_industry_preview_suite.cpp
+            ${INPUT_FEEDBACK_SOURCES}
         OBJECT_LIBS ui_objects gesture_objects service_objects dialog_objects
         CMAKE_DEPS tools3000_content_rs_target tools3000_clipboard_rs_target tools3000_kbd_remap_rs_target
         LINK_LIBS

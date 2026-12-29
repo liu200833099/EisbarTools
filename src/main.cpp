@@ -105,6 +105,7 @@
 #include "core/utils/OutOfProcessFileDialog.h"
 #include "core/utils/ActiveFolderDetector.h"
 #include "omni/OmniSuiteHost.h"
+#include "omni/InputFeedback.h"
 
 // ── 常量 ─────────────────────────────────────────────────────────────────────
 static constexpr const wchar_t* WINDOW_CLASS_NAME = L"Tools3000_MessageWindow";
@@ -282,7 +283,9 @@ void syncForegroundFullscreenState(bool forceRefresh = false) {
         }
     }
 
-    tools3000::ui::SpotlightOverlay::instance().refreshFullscreenBypassState(fg);
+    auto& spotlight = tools3000::ui::SpotlightOverlay::instance();
+    spotlight.refreshFullscreenBypassState(fg);
+    tools3000::omni::InputFeedback::instance().setSuspended(spotlight.cachedFullscreenBypass());
 }
 
 std::string jsonStringOr(const nlohmann::json& obj, const char* key, std::string fallback = {}) {
@@ -2635,7 +2638,7 @@ void initializeSubsystems(HWND hwnd, bool preloadSettings) {
     tools3000::core::KeyboardHook::instance().setKeyboardActivityCallback([](DWORD vk, WPARAM wp) {
         tools3000::ui::SpotlightOverlay::instance().onKeyboardEvent(vk, wp);
         if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
-            tools3000::omni::OmniSuiteHost::instance().onInputActivity(wp);
+            tools3000::omni::InputFeedback::instance().onInputActivity(wp);
         }
     });
     // 将「光标聚光灯聚焦」正式纳入 HotkeyManager 单一事实源（支持任意快捷键与 Double+Ctrl/Alt/Shift，展示在快捷键总览）

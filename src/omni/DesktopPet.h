@@ -13,6 +13,7 @@ public:
     ~DesktopPet() { hide(); }
 
     void show(int scalePercent);
+    void suspend();
     void hide();
     void onKey();
     void onMouseMove();

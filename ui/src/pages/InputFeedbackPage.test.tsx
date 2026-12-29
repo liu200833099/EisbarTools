@@ -7,7 +7,11 @@ import type en from '../i18n/locales/en.json';
 import { InputFeedbackPage } from './InputFeedbackPage';
 
 const request = vi.fn();
-vi.mock('../hooks/useBridge', () => ({ bridgeRequest: (...args: unknown[]) => request(...args) }));
+const listeners = new Map<string, (data: unknown) => void>();
+vi.mock('../hooks/useBridge', () => ({
+  bridgeRequest: (...args: unknown[]) => request(...args),
+  useBridgeEvent: (event: string, listener: (data: unknown) => void) => listeners.set(event, listener),
+}));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
 const defaults = {
@@ -22,6 +26,7 @@ const cases = [
 
 afterEach(() => {
   cleanup();
+  listeners.clear();
   request.mockReset();
 });
 
@@ -66,6 +71,22 @@ describe('Input feedback tools', () => {
     expect(input.value).toBe('0');
     await act(async () => { fireEvent.change(input, { target: { value: '75' } }); });
     expect(input.value).toBe('0');
+  });
+
+  it('keeps the reset state even when an older volume change finishes later', async () => {
+    const enabled = { ...defaults, keyboard_sound: true, keyboardVolume: 20 };
+    let finishSave!: (value: typeof enabled) => void;
+    request.mockResolvedValueOnce(enabled)
+      .mockReturnValueOnce(new Promise<typeof enabled>((resolve) => { finishSave = resolve; }));
+    render(<InputFeedbackPage plugin="keyboard_sound" />);
+    const input = await screen.findByRole<HTMLInputElement>('textbox');
+    fireEvent.change(input, { target: { value: '65' } });
+    expect(request).toHaveBeenCalledWith('omni.feedback.setSettings', { keyboardVolume: 65 });
+    act(() => listeners.get('omni.feedback.changed')!(defaults));
+    await act(async () => { finishSave({ ...enabled, keyboardVolume: 65 }); });
+    expect(screen.getByRole<HTMLInputElement>('checkbox').checked).toBe(false);
+    expect(input.disabled).toBe(true);
+    expect(input.value).toBe('50');
   });
 
   it('registers searchable core tools with settings and plugin copy in all 16 locales', () => {

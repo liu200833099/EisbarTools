@@ -8,7 +8,7 @@ namespace tools3000::omni {
 
 void DesktopPet::show(int percent) {
     percent = std::clamp(percent, 50, 200);
-    if (hwnd_ && scale_ == percent) return;
+    if (hwnd_ && scale_ == percent && IsWindowVisible(hwnd_)) return;
     scale_ = percent;
     if (!hwnd_) {
         Gdiplus::GdiplusStartupInput input;
@@ -35,11 +35,21 @@ void DesktopPet::show(int percent) {
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
 }
 
-void DesktopPet::hide() {
-    if (hwnd_) DestroyWindow(hwnd_);
-    hwnd_ = nullptr;
+void DesktopPet::suspend() {
+    if (!hwnd_) return;
+    if (GetCapture() == hwnd_) ReleaseCapture();
+    KillTimer(hwnd_, 1);
     animating_ = false;
     keyEnd_ = moveEnd_ = clickEnd_ = 0;
+    ShowWindow(hwnd_, SW_HIDE);
+}
+
+void DesktopPet::hide() {
+    if (hwnd_) {
+        suspend();
+        DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
+    }
     releaseSurface();
     if (gdiplus_) Gdiplus::GdiplusShutdown(gdiplus_);
     gdiplus_ = 0;
@@ -155,6 +165,7 @@ LRESULT CALLBACK DesktopPet::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
     switch (msg) {
     case WM_TIMER: {
+        if (!self->animating_) return 0;
         const auto now = GetTickCount64();
         self->render();
         if (now >= self->keyEnd_ && now >= self->moveEnd_ && now >= self->clickEnd_) {

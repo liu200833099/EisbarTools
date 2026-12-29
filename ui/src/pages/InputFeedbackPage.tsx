@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FC } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Card, DisabledCascade, NumberInput, PageSkeleton, SettingRow, Toggle } from '../components/UIKit';
-import { bridgeRequest } from '../hooks/useBridge';
+import { bridgeRequest, useBridgeEvent } from '../hooks/useBridge';
 
 interface FeedbackState {
   desktop_pet: boolean;
@@ -24,11 +24,19 @@ export const InputFeedbackPage: FC<{ plugin: keyof typeof SETTINGS }> = ({ plugi
   const [loadFailed, setLoadFailed] = useState(false);
   const revision = useRef(0);
 
+  useBridgeEvent('omni.feedback.changed', (data) => {
+    // Reset/import supersedes any request that was already in flight.
+    ++revision.current;
+    setState(data as FeedbackState);
+    setLoadFailed(false);
+  });
+
   useEffect(() => {
     let cancelled = false;
+    const current = revision.current;
     void bridgeRequest<FeedbackState>('omni.feedback.getState', undefined, { silent: true })
-      .then((result) => { if (!cancelled) setState(result); })
-      .catch(() => { if (!cancelled) setLoadFailed(true); });
+      .then((result) => { if (!cancelled && current === revision.current) setState(result); })
+      .catch(() => { if (!cancelled && current === revision.current) setLoadFailed(true); });
     return () => { cancelled = true; };
   }, []);
 

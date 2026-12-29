@@ -13,9 +13,7 @@
 #include <vector>
 #include <nlohmann/json.hpp>
 
-#include "omni/DesktopPet.h"
 #include "omni/DisplayCcdEngine.h"
-#include "omni/InputSounds.h"
 #include "omni/MultiSlotTray.h"
 #include "omni/NonActivatingConfirmDialog.h"
 #include "omni/PerfSampler.h"
@@ -55,8 +53,6 @@ public:
 
     /// 保留中键放大镜原有的手势暂停与全屏让位逻辑。
     void onLowLevelMouseEvent(WPARAM wp) noexcept;
-    /// 复用宿主输入分发链，只接收事件类型，不接收键值。
-    void onInputActivity(WPARAM message) noexcept;
 
     /// 在「功能模块」页实时热启停（无需重启）
     bool setModuleEnabled(const std::string& moduleId, bool enabled);
@@ -84,8 +80,6 @@ private:
     void syncDesktopWidgetState();
     void applyQuickHideState();
     void applyMagnifierState();
-    void applyFeedbackState();
-    nlohmann::json feedbackState() const;
 
     // BatteryHub 后台扫描与通知
     void startBatteryWorker();
@@ -130,11 +124,6 @@ private:
     std::atomic<bool> m_perfEnabled{false};
     std::atomic<bool> m_quickHideEnabled{false};
     std::atomic<bool> m_magnifierEnabled{false};
-    std::atomic<bool> m_petEnabled{false};
-    std::atomic<bool> m_mouseSoundEnabled{false};
-    std::atomic<bool> m_keyboardSoundEnabled{false};
-    DesktopPet m_pet;
-    InputSounds m_sounds;
 
     // BatteryHub 状态
     HMODULE m_batteryDll = nullptr;
