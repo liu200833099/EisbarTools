@@ -64,7 +64,10 @@
     "system_auto": "Display & Network",
     "perf_guard": "Memory Forensics",
     "quick_hide": "QuickHide Boss Key",
-    "screen_magnifier": "Screen Magnifier"
+    "screen_magnifier": "Screen Magnifier",
+    "desktop_pet": "Thú cưng trên màn hình",
+    "mouse_sound": "Âm thanh chuột",
+    "keyboard_sound": "Âm thanh bàn phím"
   },
   "navSubtitle": {
     "stats": "Thống kê hoạt động nhấn phím và sử dụng chuột",
@@ -97,7 +100,10 @@
     "system_auto": "Scheduled multi-monitor CCD snapshots with LUID remapping & wired-drop WiFi auto-failover",
     "perf_guard": "Commit-memory exhaustion forensics, daily CSV history & non-activating taskbar performance bar",
     "quick_hide": "QuickHide per-process window hide (with DNF_WND_CHAT), WASAPI session mute/suspend & proportional scaling",
-    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch"
+    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch",
+    "desktop_pet": "Kéo gấu Bắc Cực đến vị trí bạn muốn trên màn hình và điều chỉnh kích thước",
+    "mouse_sound": "Điều chỉnh riêng âm lượng khi nhấp chuột",
+    "keyboard_sound": "Điều chỉnh riêng âm lượng khi gõ phím"
   },
   "extension": {
     "statusRunning": "Đang chạy",
@@ -583,6 +589,18 @@
       "keyboard_remapper": {
         "name": "Ánh xạ bàn phím",
         "description": "Bộ Ánh xạ bàn phím hợp nhất bằng Rust hỗ trợ đổi phím đơn, đổi tổ hợp phím tắt, chạy CLI/ứng dụng kèm tham số không hiện cửa sổ đen và lớp điều hướng CapsLock tùy chọn toàn cục hoặc theo ứng dụng. Mặc định TẮT, không gắn hook."
+      },
+      "desktop_pet": {
+        "name": "Thú cưng trên màn hình",
+        "description": "Khi bạn gõ, gấu dùng hai chân trước luân phiên gõ phím mà không hiển thị tên phím. Gấu di chuyển theo con trỏ chuột và phản ứng khi bạn nhấp chuột."
+      },
+      "mouse_sound": {
+        "name": "Âm thanh chuột",
+        "description": "Phát âm thanh được tổng hợp trên thiết bị mỗi khi bạn nhấp chuột."
+      },
+      "keyboard_sound": {
+        "name": "Âm thanh bàn phím",
+        "description": "Phát âm thanh được tổng hợp trên thiết bị mỗi khi bạn nhấn phím."
       }
     },
     "title": "Mô-đun & Phần mở rộng",
@@ -2097,7 +2115,10 @@
     "kw_system_auto": "display monitor layout snapshot schedule wifi wired failover ccd network",
     "kw_perf_guard": "memory commit performance forensics cpu taskbar widget overlay",
     "kw_quick_hide": "quickhide boss key hide window mute suspend scale dnf",
-    "kw_screen_magnifier": "magnifier zoom middle mouse lens"
+    "kw_screen_magnifier": "magnifier zoom middle mouse lens",
+    "kw_desktop_pet": "thú cưng màn hình gấu Bắc Cực kéo bàn phím chuột kích thước tỷ lệ",
+    "kw_mouse_sound": "chuột nút nhấp bấm tiếng âm thanh âm lượng",
+    "kw_keyboard_sound": "bàn phím nhấn gõ tiếng âm thanh âm lượng"
   },
   "onboarding": {
     "welcomeTitle": "Chào mừng đến với EisbarTools",
@@ -5210,6 +5231,12 @@
     "qhCtxRestoreNow": "Restore This Item",
     "qhScaleModalTitle": "Window Scale Ratio",
     "qhCancelBtn": "Cancel",
-    "qhApplyScaleBtn": "Apply & Save"
+    "qhApplyScaleBtn": "Apply & Save",
+    "petEnableLabel": "Bật thú cưng trên màn hình",
+    "petScale": "Tỷ lệ hiển thị thú cưng",
+    "mouseSoundEnableLabel": "Bật âm thanh chuột",
+    "mouseVolume": "Âm lượng chuột",
+    "keyboardSoundEnableLabel": "Bật âm thanh bàn phím",
+    "keyboardVolume": "Âm lượng bàn phím"
   }
 }

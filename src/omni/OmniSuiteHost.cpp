@@ -1,4 +1,5 @@
 #include "omni/OmniSuiteHost.h"
+#include "omni/InputFeedback.h"
 
 #include "core/config/ConfigManager.h"
 #include "core/events/MainThreadDispatcher.h"
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 
 namespace tools3000::omni {
 
@@ -371,6 +373,9 @@ void OmniSuiteHost::ensureColdStartAndMigrateOnce(const std::filesystem::path& d
         "/omni/quickHide/enabled",
         "/plugins/screen_magnifier/enabled",
         "/omni/magnifier/enabled",
+        "/plugins/desktop_pet/enabled",
+        "/plugins/mouse_sound/enabled",
+        "/plugins/keyboard_sound/enabled",
     };
     for (const char* k : disabledPluginKeys) {
         cfg.set<bool>(k, false);
@@ -506,6 +511,7 @@ void OmniSuiteHost::initialize(HWND messageHwnd, HINSTANCE hInstance, const std:
 void OmniSuiteHost::shutdown() {
     if (!m_initialized.exchange(false)) return;
     m_shuttingDown.store(true);
+    InputFeedback::instance().shutdown();
 
     stopBatteryWorker();
     m_multiTray.shutdown();
@@ -575,6 +581,9 @@ bool OmniSuiteHost::isModuleEnabled(const std::string& moduleId) const {
     if (moduleId == "perf_guard") return m_perfEnabled.load();
     if (moduleId == "quick_hide") return m_quickHideEnabled.load();
     if (moduleId == "screen_magnifier") return m_magnifierEnabled.load();
+    if (moduleId == "desktop_pet" || moduleId == "mouse_sound" || moduleId == "keyboard_sound") {
+        return InputFeedback::isEnabled(moduleId);
+    }
     return false;
 }
 
@@ -607,6 +616,9 @@ bool OmniSuiteHost::setModuleEnabled(const std::string& moduleId, bool enabled) 
         m_quickHideEnabled.store(enabled);
         applyQuickHideState();
         return true;
+    }
+    if (moduleId == "desktop_pet" || moduleId == "mouse_sound" || moduleId == "keyboard_sound") {
+        return cfg.set("/plugins/" + moduleId + "/enabled", enabled);
     }
     if (moduleId == "screen_magnifier") {
         cfg.set("/plugins/screen_magnifier/enabled", enabled);
@@ -646,7 +658,10 @@ json OmniSuiteHost::buildBuiltinModuleStatuses() const {
         makeItem("quick_hide", "QuickHide 老板键隐匿", m_quickHideEnabled.load(),
                  {"window-hide", "audio-mute", "proportional-scale"}),
         makeItem("screen_magnifier", "中键屏幕放大镜", m_magnifierEnabled.load(),
-                 {"magnification-lens", "middle-click-zoom"})
+                 {"magnification-lens", "middle-click-zoom"}),
+        makeItem("desktop_pet", "桌面宠物", InputFeedback::isEnabled("desktop_pet"), {"desktop-pet"}),
+        makeItem("mouse_sound", "鼠标音效", InputFeedback::isEnabled("mouse_sound"), {"mouse-sound"}),
+        makeItem("keyboard_sound", "键盘音效", InputFeedback::isEnabled("keyboard_sound"), {"keyboard-sound"})
     });
 }
 
@@ -711,6 +726,7 @@ void OmniSuiteHost::loadConfigsAndApply() {
     applyPerfGuardState();
     applyQuickHideState();
     applyMagnifierState();
+    InputFeedback::instance().initialize();
 }
 
 // ── BatteryHub 子系统 ────────────────────────────────────────────────────────
@@ -1335,7 +1351,7 @@ void OmniSuiteHost::applyMagnifierState() {
 void OmniSuiteHost::registerRpcHandlers() {
     auto& bridge = MessageBridge::instance();
 
-    // 0. 供功能模块页无缝并入 5 大融合模块与热开关
+    // 0. 供功能模块页列出融合模块与热开关
     bridge.registerHostHandler("omni.listModules", [this](const json&) {
         return buildBuiltinModuleStatuses();
     });
@@ -1347,6 +1363,27 @@ void OmniSuiteHost::registerRpcHandlers() {
             MessageBridge::instance().pushEvent("plugins:changed", {{"id", id}, {"enabled", enabled}});
         }
         return json{{"success", ok}, {"restartRequired", false}};
+    });
+
+    bridge.registerHostHandler("omni.feedback.getState", [](const json&) {
+        return InputFeedback::state();
+    });
+    bridge.registerHostHandler("omni.feedback.setSettings", [](const json& p) {
+        json patch;
+        for (const char* id : {"desktop_pet", "mouse_sound", "keyboard_sound"}) {
+            if (p.contains(id)) patch["plugins"][id]["enabled"] = p.at(id).get<bool>();
+        }
+        for (const char* field : {"petScale", "mouseVolume", "keyboardVolume"}) {
+            if (!p.contains(field) || !p.at(field).is_number_integer()) continue;
+            const bool scale = std::string_view(field) == "petScale";
+            patch["omni"]["feedback"][field] = std::clamp(p.at(field).get<int>(), scale ? 50 : 0, scale ? 200 : 100);
+        }
+        if (!patch.empty() && ConfigManager::instance().mergePatch(patch, "/omni/feedback") && patch.contains("plugins")) {
+            for (const auto& [id, settings] : patch.at("plugins").items()) {
+                MessageBridge::instance().pushEvent("plugins:changed", {{"id", id}, {"enabled", settings.at("enabled")}});
+            }
+        }
+        return InputFeedback::state();
     });
 
     // 1. Flyout 总控摘要

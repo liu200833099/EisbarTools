@@ -64,7 +64,10 @@
     "system_auto": "Display & Network",
     "perf_guard": "Memory Forensics",
     "quick_hide": "QuickHide Boss Key",
-    "screen_magnifier": "Screen Magnifier"
+    "screen_magnifier": "Screen Magnifier",
+    "desktop_pet": "رفيق سطح المكتب",
+    "mouse_sound": "أصوات الفأرة",
+    "keyboard_sound": "أصوات لوحة المفاتيح"
   },
   "navSubtitle": {
     "stats": "إحصائيات استخدام لوحة المفاتيح والماوس",
@@ -97,7 +100,10 @@
     "system_auto": "Scheduled multi-monitor CCD snapshots with LUID remapping & wired-drop WiFi auto-failover",
     "perf_guard": "Commit-memory exhaustion forensics, daily CSV history & non-activating taskbar performance bar",
     "quick_hide": "QuickHide per-process window hide (with DNF_WND_CHAT), WASAPI session mute/suspend & proportional scaling",
-    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch"
+    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch",
+    "desktop_pet": "اسحب الدب القطبي إلى أي مكان على سطح المكتب واضبط حجمه",
+    "mouse_sound": "اضبط مستوى صوت نقرات الفأرة بشكل مستقل",
+    "keyboard_sound": "اضبط مستوى صوت ضغطات المفاتيح بشكل مستقل"
   },
   "extension": {
     "statusRunning": "قيد التشغيل",
@@ -583,6 +589,18 @@
       "keyboard_remapper": {
         "name": "إعادة تعيين لوحة المفاتيح",
         "description": "محرك إعادة تعيين لوحة المفاتيح الموحّد المبني بـ Rust الذي يدعم إعادة تعيين المفاتيح الفردية، وإعادة تعيين الاختصارات، ومشغّل CLI والبرامج الصامت مع الوسيطات، وطبقة تنقل اختيارية لـ CapsLock على مستوى النظام أو لكل تطبيق. معطّل افتراضيًا دون أي خطافات."
+      },
+      "desktop_pet": {
+        "name": "رفيق سطح المكتب",
+        "description": "ينقر الدب على المفاتيح بكفّيه بالتناوب أثناء الكتابة من دون عرض أسماء المفاتيح. ويتبع حركة مؤشر الفأرة ويستجيب للنقرات."
+      },
+      "mouse_sound": {
+        "name": "أصوات الفأرة",
+        "description": "يصدر مع كل نقرة بالفأرة صوت يُولَّد محليًا على الجهاز."
+      },
+      "keyboard_sound": {
+        "name": "أصوات لوحة المفاتيح",
+        "description": "يصدر مع كل ضغطة مفتاح صوت يُولَّد محليًا على الجهاز."
       }
     },
     "title": "الوحدات والملحقات",
@@ -2097,7 +2115,10 @@
     "kw_system_auto": "display monitor layout snapshot schedule wifi wired failover ccd network",
     "kw_perf_guard": "memory commit performance forensics cpu taskbar widget overlay",
     "kw_quick_hide": "quickhide boss key hide window mute suspend scale dnf",
-    "kw_screen_magnifier": "magnifier zoom middle mouse lens"
+    "kw_screen_magnifier": "magnifier zoom middle mouse lens",
+    "kw_desktop_pet": "سطح المكتب رفيق حيوان أليف دب قطبي سحب مفاتيح فأرة حجم تكبير تصغير",
+    "kw_mouse_sound": "فأرة ماوس زر نقر نقرة صوت مؤثرات مستوى الصوت",
+    "kw_keyboard_sound": "لوحة المفاتيح كتابة ضغطات مفاتيح صوت مؤثرات مستوى الصوت"
   },
   "onboarding": {
     "welcomeTitle": "مرحباً بك في EisbarTools",
@@ -5210,6 +5231,12 @@
     "qhCtxRestoreNow": "Restore This Item",
     "qhScaleModalTitle": "Window Scale Ratio",
     "qhCancelBtn": "Cancel",
-    "qhApplyScaleBtn": "Apply & Save"
+    "qhApplyScaleBtn": "Apply & Save",
+    "petEnableLabel": "تفعيل رفيق سطح المكتب",
+    "petScale": "حجم الدب القطبي",
+    "mouseSoundEnableLabel": "تفعيل أصوات الفأرة",
+    "mouseVolume": "مستوى صوت الفأرة",
+    "keyboardSoundEnableLabel": "تفعيل أصوات لوحة المفاتيح",
+    "keyboardVolume": "مستوى صوت لوحة المفاتيح"
   }
 }

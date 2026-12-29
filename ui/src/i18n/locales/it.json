@@ -64,7 +64,10 @@
     "system_auto": "Display & Network",
     "perf_guard": "Memory Forensics",
     "quick_hide": "QuickHide Boss Key",
-    "screen_magnifier": "Screen Magnifier"
+    "screen_magnifier": "Screen Magnifier",
+    "desktop_pet": "Mascotte del desktop",
+    "mouse_sound": "Suoni del mouse",
+    "keyboard_sound": "Suoni della tastiera"
   },
   "navSubtitle": {
     "stats": "Statistiche di utilizzo di tastiera e mouse",
@@ -97,7 +100,10 @@
     "system_auto": "Scheduled multi-monitor CCD snapshots with LUID remapping & wired-drop WiFi auto-failover",
     "perf_guard": "Commit-memory exhaustion forensics, daily CSV history & non-activating taskbar performance bar",
     "quick_hide": "QuickHide per-process window hide (with DNF_WND_CHAT), WASAPI session mute/suspend & proportional scaling",
-    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch"
+    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch",
+    "desktop_pet": "Trascina l’orso polare dove vuoi sul desktop e regolane le dimensioni",
+    "mouse_sound": "Regola separatamente il volume dei clic del mouse",
+    "keyboard_sound": "Regola separatamente il volume della digitazione"
   },
   "extension": {
     "statusRunning": "In esecuzione",
@@ -583,6 +589,18 @@
       "keyboard_remapper": {
         "name": "Rimappatura tastiera",
         "description": "Motore unificato di rimappatura tastiera in Rust con rimappatura tasto singolo, scorciatoie, avvio silenzioso di CLI/programmi con argomenti e livello di navigazione CapsLock opzionale globale o per app. Disattivato per impostazione predefinita con zero hook."
+      },
+      "desktop_pet": {
+        "name": "Mascotte del desktop",
+        "description": "Mentre scrivi, l’orso batte sui tasti alternando le zampe, senza mostrare i nomi dei tasti. Segue il puntatore del mouse e reagisce ai clic."
+      },
+      "mouse_sound": {
+        "name": "Suoni del mouse",
+        "description": "A ogni clic del mouse viene riprodotto un suono sintetizzato sul dispositivo."
+      },
+      "keyboard_sound": {
+        "name": "Suoni della tastiera",
+        "description": "Alla pressione di ogni tasto viene riprodotto un suono sintetizzato sul dispositivo."
       }
     },
     "title": "Plugin ed estensioni",
@@ -2097,7 +2115,10 @@
     "kw_system_auto": "display monitor layout snapshot schedule wifi wired failover ccd network",
     "kw_perf_guard": "memory commit performance forensics cpu taskbar widget overlay",
     "kw_quick_hide": "quickhide boss key hide window mute suspend scale dnf",
-    "kw_screen_magnifier": "magnifier zoom middle mouse lens"
+    "kw_screen_magnifier": "magnifier zoom middle mouse lens",
+    "kw_desktop_pet": "desktop mascotte orso polare trascina zampe tastiera mouse dimensioni scala",
+    "kw_mouse_sound": "mouse pulsante clic suono audio volume",
+    "kw_keyboard_sound": "tastiera tasto pressione digitazione suono audio volume"
   },
   "onboarding": {
     "welcomeTitle": "Benvenuto in EisbarTools",
@@ -5210,6 +5231,12 @@
     "qhCtxRestoreNow": "Restore This Item",
     "qhScaleModalTitle": "Window Scale Ratio",
     "qhCancelBtn": "Cancel",
-    "qhApplyScaleBtn": "Apply & Save"
+    "qhApplyScaleBtn": "Apply & Save",
+    "petEnableLabel": "Attiva la mascotte del desktop",
+    "petScale": "Dimensioni della mascotte",
+    "mouseSoundEnableLabel": "Attiva i suoni del mouse",
+    "mouseVolume": "Volume del mouse",
+    "keyboardSoundEnableLabel": "Attiva i suoni della tastiera",
+    "keyboardVolume": "Volume della tastiera"
   }
 }

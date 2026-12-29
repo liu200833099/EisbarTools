@@ -64,7 +64,10 @@
     "system_auto": "Display & Network",
     "perf_guard": "Memory Forensics",
     "quick_hide": "QuickHide Boss Key",
-    "screen_magnifier": "Screen Magnifier"
+    "screen_magnifier": "Screen Magnifier",
+    "desktop_pet": "Desktop-Haustier",
+    "mouse_sound": "Mausgeräusche",
+    "keyboard_sound": "Tastaturgeräusche"
   },
   "navSubtitle": {
     "stats": "Tastatur- und Mausaktivitätsstatistiken",
@@ -97,7 +100,10 @@
     "system_auto": "Scheduled multi-monitor CCD snapshots with LUID remapping & wired-drop WiFi auto-failover",
     "perf_guard": "Commit-memory exhaustion forensics, daily CSV history & non-activating taskbar performance bar",
     "quick_hide": "QuickHide per-process window hide (with DNF_WND_CHAT), WASAPI session mute/suspend & proportional scaling",
-    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch"
+    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch",
+    "desktop_pet": "Ziehe den Eisbären an die gewünschte Stelle und passe seine Größe an",
+    "mouse_sound": "Lautstärke der Mausklicks separat einstellen",
+    "keyboard_sound": "Lautstärke der Tastenanschläge separat einstellen"
   },
   "extension": {
     "statusRunning": "Wird ausgeführt",
@@ -583,6 +589,18 @@
       "keyboard_remapper": {
         "name": "Tastaturbelegung",
         "description": "Einheitliche Rust-Engine für Tastaturbelegung: Einzelne Tasten, Tastenkürzel, lautloser CLI-/Programmstarter mit Argumenten sowie optionale CapsLock-Navigationsebene global oder pro App. Standardmäßig AUS ohne Hooks."
+      },
+      "desktop_pet": {
+        "name": "Desktop-Haustier",
+        "description": "Beim Tippen schlägt der Eisbär abwechselnd mit beiden Pfoten auf die Tasten, ohne Tastennamen anzuzeigen. Er folgt dem Mauszeiger und reagiert auf Klicks."
+      },
+      "mouse_sound": {
+        "name": "Mausgeräusche",
+        "description": "Bei jedem Mausklick wird ein lokal erzeugtes Klickgeräusch abgespielt."
+      },
+      "keyboard_sound": {
+        "name": "Tastaturgeräusche",
+        "description": "Bei jedem Tastendruck wird ein lokal erzeugtes Tippgeräusch abgespielt."
       }
     },
     "title": "Plugins & Erweiterungen",
@@ -2097,7 +2115,10 @@
     "kw_system_auto": "display monitor layout snapshot schedule wifi wired failover ccd network",
     "kw_perf_guard": "memory commit performance forensics cpu taskbar widget overlay",
     "kw_quick_hide": "quickhide boss key hide window mute suspend scale dnf",
-    "kw_screen_magnifier": "magnifier zoom middle mouse lens"
+    "kw_screen_magnifier": "magnifier zoom middle mouse lens",
+    "kw_desktop_pet": "Desktop Haustier Eisbär ziehen Pfoten Tastatur Maus Größe Skalierung",
+    "kw_mouse_sound": "Maus Maustaste Klick Klickgeräusch Ton Klang Lautstärke",
+    "kw_keyboard_sound": "Tastatur Taste Tastendruck Tippen Geräusch Ton Klang Lautstärke"
   },
   "onboarding": {
     "welcomeTitle": "Willkommen bei EisbarTools",
@@ -5210,6 +5231,12 @@
     "qhCtxRestoreNow": "Restore This Item",
     "qhScaleModalTitle": "Window Scale Ratio",
     "qhCancelBtn": "Cancel",
-    "qhApplyScaleBtn": "Apply & Save"
+    "qhApplyScaleBtn": "Apply & Save",
+    "petEnableLabel": "Desktop-Haustier aktivieren",
+    "petScale": "Größe des Haustiers",
+    "mouseSoundEnableLabel": "Mausgeräusche aktivieren",
+    "mouseVolume": "Lautstärke der Mausklicks",
+    "keyboardSoundEnableLabel": "Tastaturgeräusche aktivieren",
+    "keyboardVolume": "Lautstärke der Tastenanschläge"
   }
 }

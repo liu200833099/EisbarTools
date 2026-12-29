@@ -160,6 +160,11 @@ export const DEEP_SETTINGS_INDEX: ReadonlyArray<DeepSettingEntry> = [
   { id: 'pv-zoom', navId: 'picasa_viewer', labelKey: 'picasaViewer.defaultZoomTitle', descKey: 'picasaViewer.defaultZoomDesc', keywords: 'picasa viewer zoom scale default 200% 4k dpi 720p magnify kantu fangda moren suofang beishu' },
   { id: 'pv-custom', navId: 'picasa_viewer', labelKey: 'picasaViewer.customFormatsTitle', descKey: 'picasaViewer.customFormatsDesc', keywords: 'picasa format config default apps extension raw heic avif geshi guanlian' },
   { id: 'sch-preview-key', navId: 'hotkeys', labelKey: 'searchPage.previewShortcutLabel', descKey: 'searchPage.previewShortcutDesc', keywords: 'search quicklook preview shortcut f3 space sousuo yulan kuaijiejian' },
+  // Desktop pet & input sounds
+  { id: 'pet-scale', navId: 'desktop_pet', labelKey: 'omni.petScale', descKey: 'plugins.items.desktop_pet.description', keywords: 'desktop pet polar bear scale size zhuochong beijixiong suofang' },
+  { id: 'mouse-volume', navId: 'mouse_sound', labelKey: 'omni.mouseVolume', descKey: 'plugins.items.mouse_sound.description', keywords: 'mouse click sound volume shubiao yinxiao yinliang' },
+  { id: 'keyboard-volume', navId: 'keyboard_sound', labelKey: 'omni.keyboardVolume', descKey: 'plugins.items.keyboard_sound.description', keywords: 'keyboard typing sound volume jianpan yinxiao yinliang' },
+
   // File Locksmith & Quick Preview
   { id: 'fl-menu', navId: 'file_locksmith', labelKey: 'general.shellMenuFileLocksmith', descKey: 'general.shellMenuFileLocksmithDesc', keywords: 'file locksmith unlock lock handle process context menu explorer shift wenjian zhanyong jiesuo' },
   { id: 'fl-inspect', navId: 'file_locksmith', labelKey: 'fileLocksmith.instantInspectGroup', descKey: 'fileLocksmith.instantInspectDesc', keywords: 'inspect locked file folder process kill unlock jiance zhanyong' },

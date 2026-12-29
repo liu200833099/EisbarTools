@@ -64,7 +64,10 @@
     "system_auto": "Display & Network",
     "perf_guard": "Memory Forensics",
     "quick_hide": "QuickHide Boss Key",
-    "screen_magnifier": "Screen Magnifier"
+    "screen_magnifier": "Screen Magnifier",
+    "desktop_pet": "Zwierzak na pulpicie",
+    "mouse_sound": "Dźwięki myszy",
+    "keyboard_sound": "Dźwięki klawiatury"
   },
   "navSubtitle": {
     "stats": "Statystyki użycia klawiatury i myszy",
@@ -97,7 +100,10 @@
     "system_auto": "Scheduled multi-monitor CCD snapshots with LUID remapping & wired-drop WiFi auto-failover",
     "perf_guard": "Commit-memory exhaustion forensics, daily CSV history & non-activating taskbar performance bar",
     "quick_hide": "QuickHide per-process window hide (with DNF_WND_CHAT), WASAPI session mute/suspend & proportional scaling",
-    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch"
+    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch",
+    "desktop_pet": "Przeciągnij niedźwiedzia polarnego w dowolne miejsce na pulpicie i dostosuj jego rozmiar",
+    "mouse_sound": "Ustaw osobno głośność kliknięć myszy",
+    "keyboard_sound": "Ustaw osobno głośność naciśnięć klawiszy"
   },
   "extension": {
     "statusRunning": "Działa",
@@ -583,6 +589,18 @@
       "keyboard_remapper": {
         "name": "Mapowanie klawiatury",
         "description": "Ujednolicony silnik mapowania klawiatury w Rust obsługujący mapowanie pojedynczych klawiszy, skrótów klawiszowych, ciche uruchamianie CLI/programów z argumentami oraz opcjonalną warstwę nawigacji CapsLock globalnie lub dla wybranych aplikacji. Domyślnie WYŁ. bez haków."
+      },
+      "desktop_pet": {
+        "name": "Zwierzak na pulpicie",
+        "description": "Gdy piszesz, niedźwiedź na przemian uderza łapami w klawisze, nie pokazując ich nazw. Śledzi wskaźnik myszy i reaguje na kliknięcia."
+      },
+      "mouse_sound": {
+        "name": "Dźwięki myszy",
+        "description": "Każdemu kliknięciu myszy towarzyszy dźwięk syntetyzowany na urządzeniu."
+      },
+      "keyboard_sound": {
+        "name": "Dźwięki klawiatury",
+        "description": "Każdemu naciśnięciu klawisza towarzyszy dźwięk syntetyzowany na urządzeniu."
       }
     },
     "title": "Moduły i rozszerzenia",
@@ -2097,7 +2115,10 @@
     "kw_system_auto": "display monitor layout snapshot schedule wifi wired failover ccd network",
     "kw_perf_guard": "memory commit performance forensics cpu taskbar widget overlay",
     "kw_quick_hide": "quickhide boss key hide window mute suspend scale dnf",
-    "kw_screen_magnifier": "magnifier zoom middle mouse lens"
+    "kw_screen_magnifier": "magnifier zoom middle mouse lens",
+    "kw_desktop_pet": "pulpit zwierzak maskotka niedźwiedź polarny przeciąganie klawiatura mysz rozmiar skala",
+    "kw_mouse_sound": "mysz przycisk kliknięcie dźwięk głośność",
+    "kw_keyboard_sound": "klawiatura klawisz pisanie naciśnięcie dźwięk głośność"
   },
   "onboarding": {
     "welcomeTitle": "Witamy w EisbarTools",
@@ -5210,6 +5231,12 @@
     "qhCtxRestoreNow": "Restore This Item",
     "qhScaleModalTitle": "Window Scale Ratio",
     "qhCancelBtn": "Cancel",
-    "qhApplyScaleBtn": "Apply & Save"
+    "qhApplyScaleBtn": "Apply & Save",
+    "petEnableLabel": "Włącz zwierzaka na pulpicie",
+    "petScale": "Rozmiar zwierzaka",
+    "mouseSoundEnableLabel": "Włącz dźwięki myszy",
+    "mouseVolume": "Głośność kliknięć",
+    "keyboardSoundEnableLabel": "Włącz dźwięki klawiatury",
+    "keyboardVolume": "Głośność klawiatury"
   }
 }

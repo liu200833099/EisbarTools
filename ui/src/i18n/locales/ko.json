@@ -64,7 +64,10 @@
     "system_auto": "Display & Network",
     "perf_guard": "Memory Forensics",
     "quick_hide": "QuickHide Boss Key",
-    "screen_magnifier": "Screen Magnifier"
+    "screen_magnifier": "Screen Magnifier",
+    "desktop_pet": "데스크톱 펫",
+    "mouse_sound": "마우스 효과음",
+    "keyboard_sound": "키보드 효과음"
   },
   "navSubtitle": {
     "stats": "키보드 및 마우스 사용 활동 통계",
@@ -97,7 +100,10 @@
     "system_auto": "Scheduled multi-monitor CCD snapshots with LUID remapping & wired-drop WiFi auto-failover",
     "perf_guard": "Commit-memory exhaustion forensics, daily CSV history & non-activating taskbar performance bar",
     "quick_hide": "QuickHide per-process window hide (with DNF_WND_CHAT), WASAPI session mute/suspend & proportional scaling",
-    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch"
+    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch",
+    "desktop_pet": "북극곰을 바탕 화면의 원하는 위치로 끌어다 놓고 크기를 조절하세요",
+    "mouse_sound": "마우스 클릭 음량을 별도로 조절하세요",
+    "keyboard_sound": "키보드 타건 음량을 별도로 조절하세요"
   },
   "extension": {
     "statusRunning": "실행 중",
@@ -583,6 +589,18 @@
       "keyboard_remapper": {
         "name": "키보드 리매퍼",
         "description": "Rust 기반 통합 키보드 리매핑 엔진. 단일 키 변경, 단축키 재매핑, 콘솔 창 없는 CLI/프로그램 실행, 앱별 프로필과 CapsLock 레이어를 지원합니다. 기본 꺼짐(훅 없음)."
+      },
+      "desktop_pet": {
+        "name": "데스크톱 펫",
+        "description": "북극곰이 입력에 맞춰 양쪽 앞발로 번갈아 키를 두드립니다. 키 이름은 표시하지 않습니다. 마우스 포인터를 따라 움직이고 클릭에 반응합니다."
+      },
+      "mouse_sound": {
+        "name": "마우스 효과음",
+        "description": "마우스를 클릭할 때마다 기기에서 합성한 클릭 소리를 재생합니다."
+      },
+      "keyboard_sound": {
+        "name": "키보드 효과음",
+        "description": "키를 누를 때마다 기기에서 합성한 타건 소리를 재생합니다."
       }
     },
     "title": "기능 모듈 및 확장",
@@ -2097,7 +2115,10 @@
     "kw_system_auto": "display monitor layout snapshot schedule wifi wired failover ccd network",
     "kw_perf_guard": "memory commit performance forensics cpu taskbar widget overlay",
     "kw_quick_hide": "quickhide boss key hide window mute suspend scale dnf",
-    "kw_screen_magnifier": "magnifier zoom middle mouse lens"
+    "kw_screen_magnifier": "magnifier zoom middle mouse lens",
+    "kw_desktop_pet": "바탕 화면 데스크톱 펫 북극곰 드래그 키보드 마우스 크기 배율",
+    "kw_mouse_sound": "마우스 클릭 버튼 효과음 소리 볼륨 음량",
+    "kw_keyboard_sound": "키보드 입력 타자 타건 키 효과음 소리 볼륨 음량"
   },
   "onboarding": {
     "welcomeTitle": "EisbarTools에 오신 것을 환영합니다",
@@ -5210,6 +5231,12 @@
     "qhCtxRestoreNow": "Restore This Item",
     "qhScaleModalTitle": "Window Scale Ratio",
     "qhCancelBtn": "Cancel",
-    "qhApplyScaleBtn": "Apply & Save"
+    "qhApplyScaleBtn": "Apply & Save",
+    "petEnableLabel": "데스크톱 펫 사용",
+    "petScale": "펫 크기",
+    "mouseSoundEnableLabel": "마우스 효과음 사용",
+    "mouseVolume": "마우스 음량",
+    "keyboardSoundEnableLabel": "키보드 효과음 사용",
+    "keyboardVolume": "키보드 음량"
   }
 }

@@ -64,7 +64,10 @@
     "system_auto": "Display & Network",
     "perf_guard": "Memory Forensics",
     "quick_hide": "QuickHide Boss Key",
-    "screen_magnifier": "Screen Magnifier"
+    "screen_magnifier": "Screen Magnifier",
+    "desktop_pet": "Mascota de escritorio",
+    "mouse_sound": "Sonidos del ratón",
+    "keyboard_sound": "Sonidos del teclado"
   },
   "navSubtitle": {
     "stats": "Actividad y estadísticas de teclado y ratón",
@@ -97,7 +100,10 @@
     "system_auto": "Scheduled multi-monitor CCD snapshots with LUID remapping & wired-drop WiFi auto-failover",
     "perf_guard": "Commit-memory exhaustion forensics, daily CSV history & non-activating taskbar performance bar",
     "quick_hide": "QuickHide per-process window hide (with DNF_WND_CHAT), WASAPI session mute/suspend & proportional scaling",
-    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch"
+    "screen_magnifier": "Hold middle mouse button for live magnification lens via unified low-level mouse dispatch",
+    "desktop_pet": "Arrastra el oso polar a cualquier lugar del escritorio y ajusta su tamaño",
+    "mouse_sound": "Ajusta por separado el volumen de los clics del ratón",
+    "keyboard_sound": "Ajusta por separado el volumen de las pulsaciones"
   },
   "extension": {
     "statusRunning": "En ejecución",
@@ -583,6 +589,18 @@
       "keyboard_remapper": {
         "name": "Remapeador de Teclas",
         "description": "Motor unificado en Rust para remapear teclas simples, atajos, lanzar programas/CLI sin consola con argumentos y usar la capa CapsLock globalmente o por aplicación. Desactivado por defecto."
+      },
+      "desktop_pet": {
+        "name": "Mascota de escritorio",
+        "description": "El oso pulsa las teclas alternando las patas mientras escribes, sin mostrar los nombres de las teclas. Sigue el puntero del ratón y reacciona a los clics."
+      },
+      "mouse_sound": {
+        "name": "Sonidos del ratón",
+        "description": "Reproduce un sonido sintetizado en el dispositivo con cada clic del ratón."
+      },
+      "keyboard_sound": {
+        "name": "Sonidos del teclado",
+        "description": "Reproduce un sonido sintetizado en el dispositivo cada vez que pulsas una tecla."
       }
     },
     "title": "Módulos y extensiones",
@@ -2097,7 +2115,10 @@
     "kw_system_auto": "display monitor layout snapshot schedule wifi wired failover ccd network",
     "kw_perf_guard": "memory commit performance forensics cpu taskbar widget overlay",
     "kw_quick_hide": "quickhide boss key hide window mute suspend scale dnf",
-    "kw_screen_magnifier": "magnifier zoom middle mouse lens"
+    "kw_screen_magnifier": "magnifier zoom middle mouse lens",
+    "kw_desktop_pet": "escritorio mascota oso polar arrastrar patas teclado ratón tamaño escala",
+    "kw_mouse_sound": "ratón mouse botón clic sonido audio volumen",
+    "kw_keyboard_sound": "teclado tecla escritura pulsación sonido audio volumen"
   },
   "onboarding": {
     "welcomeTitle": "Te damos la bienvenida a EisbarTools",
@@ -5210,6 +5231,12 @@
     "qhCtxRestoreNow": "Restore This Item",
     "qhScaleModalTitle": "Window Scale Ratio",
     "qhCancelBtn": "Cancel",
-    "qhApplyScaleBtn": "Apply & Save"
+    "qhApplyScaleBtn": "Apply & Save",
+    "petEnableLabel": "Activar mascota de escritorio",
+    "petScale": "Escala de la mascota",
+    "mouseSoundEnableLabel": "Activar sonidos del ratón",
+    "mouseVolume": "Volumen del ratón",
+    "keyboardSoundEnableLabel": "Activar sonidos del teclado",
+    "keyboardVolume": "Volumen del teclado"
   }
 }

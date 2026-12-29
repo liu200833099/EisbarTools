@@ -12,10 +12,13 @@ import {
   FolderSymlink,
   Image as ImageIcon,
   Keyboard,
+  KeyboardMusic,
   LayoutGrid,
   LockOpen,
   Monitor,
   Mouse,
+  MousePointerClick,
+  PawPrint,
   Puzzle,
   RotateCw,
   Search,
@@ -100,6 +103,9 @@ const ICONS = {
   perf_guard: Activity,
   quick_hide: EyeOff,
   screen_magnifier: ZoomIn,
+  desktop_pet: PawPrint,
+  mouse_sound: MousePointerClick,
+  keyboard_sound: KeyboardMusic,
 } as const;
 
 const ALL_BUILTIN_DOMAIN_IDS = new Set<string>(

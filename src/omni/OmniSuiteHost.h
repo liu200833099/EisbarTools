@@ -27,8 +27,8 @@ namespace tools3000::omni {
 
 /// OmniTool 一体化融合中控器：
 /// 统一协调 BatteryHub（外设电量 + 固定 GUID 多槽位托盘）、SystemAuto（多屏 CCD 调度 + 断网连 WiFi）、
-/// PerfGuard（提交内存取证 + 任务栏贴面悬浮条）、QuickHide（老板键隐匿 + 静音/缩放）与 ScreenMagnifier（中键放大镜）。
-/// 全部 5 大模块均遵循“关闭即零线程/零窗口/零钩子/零托盘占用”的按需运行契约。
+/// PerfGuard（提交内存取证 + 任务栏贴面悬浮条）、QuickHide（老板键隐匿 + 静音/缩放）、中键放大镜、桌宠与键鼠音效。
+/// 各模块遵循“关闭即零线程/零窗口/零钩子/零托盘占用”的按需运行契约。
 class OmniSuiteHost {
 public:
     static constexpr UINT WM_OMNI_BATTERY_TRAY = WM_APP + 215;
@@ -51,14 +51,14 @@ public:
     /// 在主消息窗口 MessageWindowProc 中转发处理（返回 true 表示已消费）
     bool handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT wmTaskbarCreated);
 
-    /// 在统一鼠标钩子分发链中调用（零延迟逃逸到主线程，与鼠标手势零冲突）
+    /// 保留中键放大镜原有的手势暂停与全屏让位逻辑。
     void onLowLevelMouseEvent(WPARAM wp) noexcept;
 
-    /// 当「功能模块」页开关 5 大融合模块时实时热启停（无需重启）
+    /// 在「功能模块」页实时热启停（无需重启）
     bool setModuleEnabled(const std::string& moduleId, bool enabled);
     bool isModuleEnabled(const std::string& moduleId) const;
 
-    /// 返回 5 大融合模块的 PluginStatus 风格 JSON（供功能模块页无缝并入总览）
+    /// 返回各融合模块的 PluginStatus 风格 JSON（供功能模块页无缝并入总览）
     nlohmann::json buildBuiltinModuleStatuses() const;
 
     /// 返回给 BatteryHub 风格 Flyout 的聚合摘要 JSON
@@ -118,7 +118,7 @@ private:
     std::atomic<bool> m_initialized{false};
     std::atomic<bool> m_shuttingDown{false};
 
-    // 5 大模块开关（原子缓存，默认全部关闭，按需热启停）
+    // 模块开关（原子缓存，默认全部关闭，按需热启停）
     std::atomic<bool> m_batteryEnabled{false};
     std::atomic<bool> m_systemAutoEnabled{false};
     std::atomic<bool> m_perfEnabled{false};

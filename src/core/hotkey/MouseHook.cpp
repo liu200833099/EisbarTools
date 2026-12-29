@@ -279,6 +279,7 @@ void MouseHook::uninstall() {
     // 1. 优先原子摘除回调可见指针并注销全局 Windows 鼠标底层钩子，切断新事件进入
     {
         std::lock_guard lock(m_callbackMutex);
+        m_feedbackCallback.store(nullptr, std::memory_order_release);
         m_hasActivityCallback.store(false, std::memory_order_release);
         m_activityCallback.store(nullptr, std::memory_order_seq_cst);
         m_hasPreInterceptor.store(false, std::memory_order_release);
@@ -337,6 +338,10 @@ void MouseHook::setFullscreenSuspended(bool suspended) {
 
 bool MouseHook::isFullscreenSuspended() const {
     return m_fullscreenSuspended.load(std::memory_order_relaxed);
+}
+
+void MouseHook::setFeedbackCallback(FeedbackCallback cb) {
+    m_feedbackCallback.store(cb, std::memory_order_release);
 }
 
 void MouseHook::setMouseActivityCallback(std::function<void(int, long, long)> cb) {
@@ -469,8 +474,12 @@ LRESULT CALLBACK MouseHook::lowLevelMouseProc(int nCode, WPARAM wParam, LPARAM l
         EventBus::instance().publish(MouseActivityEvent{pressedButton, data->pt.x, data->pt.y});
     }
 
-    if (!self.m_paused.load(std::memory_order_relaxed) &&
-        !self.m_fullscreenSuspended.load(std::memory_order_relaxed)) {
+    const bool fullscreen = self.m_fullscreenSuspended.load(std::memory_order_relaxed);
+    if (!fullscreen && (pressedButton != -1 || wParam == WM_XBUTTONDOWN || wParam == WM_MOUSEMOVE)) {
+        if (auto feedback = self.m_feedbackCallback.load(std::memory_order_acquire)) feedback(wParam);
+    }
+
+    if (!self.m_paused.load(std::memory_order_relaxed) && !fullscreen) {
         struct ActiveHookCallGuard {
             std::atomic<uint32_t>& counter;
             explicit ActiveHookCallGuard(std::atomic<uint32_t>& c) noexcept : counter(c) {
