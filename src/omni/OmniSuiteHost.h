@@ -135,6 +135,7 @@ private:
     std::atomic<bool> m_batteryWorkerRunning{false};
     std::atomic<bool> m_batteryScanRequested{false};
     std::thread m_batteryWorker;
+    std::mutex m_batteryScanMutex;
     mutable std::mutex m_batteryMutex;
     nlohmann::json m_lastBatteries = nlohmann::json::array();
     std::unordered_map<std::string, int64_t> m_lowBatteryNotifiedAt;

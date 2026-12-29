@@ -12,7 +12,10 @@ use types::{BatteryDeviceSnapshot, HidInspectItem};
 
 /// 执行一次完整的多通道电量扫描（系统电池 + Windows 蓝牙 + BLE GATT + XInput + HID 外设）
 /// 每个子通道独立 catch_unwind，单设备异常绝不影响其他设备或宿主进程。
-pub fn scan_all_devices(include_laptop: bool, include_ble_gatt: bool) -> Vec<BatteryDeviceSnapshot> {
+pub fn scan_all_devices(
+    include_laptop: bool,
+    include_ble_gatt: bool,
+) -> Vec<BatteryDeviceSnapshot> {
     let mut all = Vec::new();
 
     if include_laptop {
@@ -48,11 +51,13 @@ pub fn scan_all_devices(include_laptop: bool, include_ble_gatt: bool) -> Vec<Bat
         }
     }
 
+    // 只输出有电量的设备。无电量设备仍可通过独立的 HID 枚举接口检查。
+    all.retain(|device| matches!(device.capacity, Some(0..=100)));
     // 稳定排序：在线且电量低的优先（符合 BatteryHub 默认紧迫度排序），离线排后
     all.sort_by(|a, b| {
         a.offline
             .cmp(&b.offline)
-            .then_with(|| a.capacity.unwrap_or(101).cmp(&b.capacity.unwrap_or(101)))
+            .then_with(|| a.capacity.cmp(&b.capacity))
             .then_with(|| a.id.cmp(&b.id))
     });
     all

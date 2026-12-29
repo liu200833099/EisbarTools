@@ -1,5 +1,5 @@
 /* ─────────────────────────────────────────────────────────────────────────────
- * BatteryHubPage.tsx — Wireless peripheral battery monitor & BatteryHub tray settings
+ * BatteryHubPage.tsx — Peripheral battery monitor & BatteryHub tray settings
  * ───────────────────────────────────────────────────────────────────────────── */
 
 import { useCallback, useEffect, useState, type FC } from 'react';
@@ -28,21 +28,9 @@ import {
   Toggle,
 } from '../components/UIKit';
 import { bridgeRequest, useBridgeEvent } from '../hooks/useBridge';
+import { hasBatteryReading, type BatteryDeviceItem } from '../utils/batteryDevices';
 
-export interface BatteryDeviceItem {
-  id: string;
-  name: string;
-  transport: string;
-  deviceType: string;
-  driverId: string;
-  capacity: number | null;
-  charging: boolean;
-  offline: boolean;
-  voltageMv: number | null;
-  vendorId: number | null;
-  productId: number | null;
-  readAtMs: number;
-}
+export type { BatteryDeviceItem } from '../utils/batteryDevices';
 
 interface BatteryHubState {
   enabled: boolean;
@@ -93,8 +81,8 @@ function DeviceIcon({ type }: { type: string }) {
   }
 }
 
-function toneColor(cap: number | null, charging: boolean, offline: boolean): string {
-  if (offline || cap == null) return 'var(--text-muted)';
+function toneColor(cap: number, charging: boolean, offline: boolean): string {
+  if (offline) return 'var(--text-muted)';
   if (charging) return '#38bdf8';
   if (cap <= 10) return '#ff6b66';
   if (cap <= 20) return '#f5a93a';
@@ -124,11 +112,18 @@ export const BatteryHubPage: FC = () => {
   useBridgeEvent('omni.battery.updated', (raw) => {
     const payload = raw as { devices?: BatteryDeviceItem[] } | null;
     if (Array.isArray(payload?.devices)) {
-      setState((prev) => ({ ...prev, devices: payload.devices! }));
+      // The DLL is loaded on first enable. Only successful scans emit this event.
+      setState((prev) => ({ ...prev, dllReady: true, devices: payload.devices! }));
     }
   });
 
   const patch = async (partial: Partial<BatteryHubState>) => {
+    if (partial.enabled && !state.dllReady) {
+      // Check the load result after enabling, before showing a missing-DLL warning.
+      await bridgeRequest('omni.battery.setSettings', partial);
+      await loadState();
+      return;
+    }
     setState((prev) => ({ ...prev, ...partial }));
     await bridgeRequest('omni.battery.setSettings', partial);
   };
@@ -139,7 +134,7 @@ export const BatteryHubPage: FC = () => {
       const res = await bridgeRequest<{ devices?: BatteryDeviceItem[] }>('omni.battery.scanNow');
       if (Array.isArray(res?.devices)) {
         setState((prev) => ({ ...prev, devices: res.devices! }));
-        toast.success(t('omni.batteryRefreshed', { count: res.devices.length }));
+        toast.success(t('omni.batteryRefreshed', { count: res.devices.filter(hasBatteryReading).length }));
       }
     } finally {
       setScanning(false);
@@ -149,18 +144,19 @@ export const BatteryHubPage: FC = () => {
   const handleInspectHid = async () => {
     const res = await bridgeRequest<{ items?: HidInspectItem[] }>('omni.battery.inspectHid');
     if (Array.isArray(res?.items)) {
-      setInspectItems(res.items.filter((x) => x.vendorId !== 0x045e));
+      setInspectItems(res.items);
     }
   };
 
   if (loading) return <PageSkeleton />;
 
+  const devices = state.devices.filter(hasBatteryReading);
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <Card>
         <SettingRow
           label={t('omni.bhEnableLabel', 'Enable Peripheral Battery Monitor')}
-          description={t('omni.bhEnableDesc', 'Native Rust HID/BLE/Bluetooth battery polling with zero background usage when disabled.')}
+          description={t('omni.bhEnableDesc')}
         >
           <Toggle id="omni-bh-enabled" checked={state.enabled} onChange={(v) => void patch({ enabled: v })} />
         </SettingRow>
@@ -171,8 +167,8 @@ export const BatteryHubPage: FC = () => {
           <Card>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
               <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                {state.dllReady
-                  ? t('omni.bhDetectedCount', { count: state.devices.length })
+                {!state.enabled || state.dllReady
+                  ? t('omni.bhDetectedCount', { count: devices.length })
                   : t('omni.bhDllMissing', 'battery_core.dll not found')}
               </span>
               <div style={{ display: 'flex', gap: 8 }}>
@@ -185,15 +181,15 @@ export const BatteryHubPage: FC = () => {
               </div>
             </div>
 
-            {state.devices.length === 0 ? (
+            {devices.length === 0 ? (
               <div style={{ padding: '20px 0', textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
-                {t('omni.bhEmptyHint', 'No wireless peripherals detected yet.')}
+                {t('omni.bhEmptyHint')}
               </div>
             ) : (
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 12 }}>
-                {state.devices.map((d) => {
+                {devices.map((d) => {
                   const color = toneColor(d.capacity, d.charging, d.offline);
-                  const pct = d.capacity ?? 0;
+                  const pct = d.offline ? null : d.capacity;
                   return (
                     <div
                       key={d.id}
@@ -208,20 +204,20 @@ export const BatteryHubPage: FC = () => {
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                           <span style={{ color }}><DeviceIcon type={d.deviceType} /></span>
-                          <span style={{ fontWeight: 600, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <span title={d.name} style={{ fontWeight: 600, fontSize: 13.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {d.name}
                           </span>
                         </div>
-                        <span style={{ fontWeight: 700, fontSize: 14, color, fontVariantNumeric: 'tabular-nums', display: 'flex', alignItems: 'center', gap: 3 }}>
+                        <span style={{ flexShrink: 0, minWidth: '4.8em', whiteSpace: 'nowrap', fontWeight: 700, fontSize: 14, color, fontVariantNumeric: 'tabular-nums', display: 'flex', alignItems: 'center', gap: 3 }}>
                           {d.charging && !d.offline && <Zap size={13} />}
-                          {d.capacity != null ? `${d.capacity}%` : (d.offline ? t('omni.bhSleep', 'Sleep') : '--')}
+                          {pct != null ? `${d.estimated ? '≈' : ''}${pct}%` : t('omni.bhSleep')}
                         </span>
                       </div>
-                      <div style={{ height: 5, borderRadius: 3, background: 'var(--border-subtle)', marginTop: 10, overflow: 'hidden' }}>
-                        <div style={{ width: `${pct}%`, height: '100%', background: color, transition: 'width 0.3s ease' }} />
+                      <div style={{ height: 5, borderRadius: 3, background: pct == null ? 'transparent' : 'var(--border-subtle)', marginTop: 10, overflow: 'hidden' }}>
+                        {pct != null && <div style={{ width: `${pct}%`, height: '100%', background: color, transition: 'width 0.3s ease' }} />}
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8, fontSize: 12, color: 'var(--text-muted)' }}>
-                        <span>{d.driverId} · {d.transport.toUpperCase()}</span>
+                        <span>{d.driverId === 'usb-hid' ? 'USB HID' : `${d.driverId} · ${d.transport.toUpperCase()}`}</span>
                         <span>
                           {d.offline
                             ? t('omni.bhOffline', 'Offline')

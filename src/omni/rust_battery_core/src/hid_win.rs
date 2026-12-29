@@ -1,6 +1,7 @@
 //! 纯 Windows 原生 HID 传输层（SetupAPI + hid.dll + 异步 OVERLAPPED 超时读写）
 //! 零第三方 C 库依赖，规避阻塞死锁并支持共享打开（与官方驱动如 G HUB 共存）。
 
+use crate::system_power::{device_battery, prop_to_string, read_devnode_prop};
 use crate::types::{HidChannel, LogicalHidDevice};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -8,9 +9,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    CM_Get_Device_IDW, CM_Get_Parent, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
+    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW, CR_SUCCESS, DIGCF_DEVICEINTERFACE,
+    DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
@@ -18,6 +19,7 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     HidD_GetSerialNumberString, HidD_SetFeature, HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS,
     HIDP_STATUS_SUCCESS, PHIDP_PREPARSED_DATA,
 };
+use windows::Win32::Devices::Properties::DEVPKEY_Device_BusReportedDeviceDesc;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
@@ -25,8 +27,8 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s)
@@ -53,21 +55,38 @@ fn parse_interface_number(path: &str) -> i32 {
     -1
 }
 
-/// 从设备路径中提取稳定的物理分组键（剥离 &MI_xx 与 &COLxx 后按 VID/PID + 容器段聚合）
-fn physical_group_key(path: &str, vid: u16, pid: u16, serial: &str) -> String {
-    if !serial.is_empty() && serial.len() >= 4 {
-        return format!("hid:{:04x}:{:04x}:{}", vid, pid, serial);
+/// HID 集合 → USB 接口（可选）→ USB 物理设备。遇到非 USB 父节点即停止，
+/// 避免把蓝牙适配器、USB 集线器或虚拟鼠标当成当前外设。
+fn usb_parent(mut node: u32, ch: &mut HidChannel) {
+    let mut level = device_battery(node);
+    for _ in 0..2 {
+        let mut parent = 0;
+        let mut id = [0u16; 256];
+        unsafe {
+            if CM_Get_Parent(&mut parent, node, 0) != CR_SUCCESS
+                || CM_Get_Device_IDW(parent, &mut id, 0) != CR_SUCCESS
+            {
+                return;
+            }
+        }
+        let instance = wide_buf_to_string(&id).to_ascii_lowercase();
+        if !instance.starts_with("usb\\vid_") {
+            return;
+        }
+        level = level.or_else(|| device_battery(parent));
+        if !instance.contains("&mi_") {
+            ch.usb_instance = Some(instance);
+            ch.usb_capacity = level;
+            if ch.product_name.is_empty() {
+                if let Some(raw) = read_devnode_prop(parent, &DEVPKEY_Device_BusReportedDeviceDesc)
+                {
+                    ch.product_name = prop_to_string(&raw);
+                }
+            }
+            return;
+        }
+        node = parent;
     }
-    let lower = path.to_lowercase();
-    // 典型路径：\\?\hid#vid_046d&pid_c547&mi_02&col01#7&1c382a5e&0&0000#{guid}
-    let parts: Vec<&str> = lower.split('#').collect();
-    if parts.len() >= 3 {
-        let seg = parts[2];
-        // 取第一段或父实例，保留 vid/pid 避免跨设备碰撞
-        let prefix = seg.split('&').next().unwrap_or("");
-        return format!("hid:{:04x}:{:04x}:{}", vid, pid, prefix);
-    }
-    format!("hid:{:04x}:{:04x}", vid, pid)
 }
 
 /// 枚举当前系统中所有在线 HID 通道
@@ -114,6 +133,10 @@ pub fn enumerate_hid_channels() -> Vec<HidChannel> {
             let mut detail_buf = vec![0u8; required_size as usize];
             let detail_ptr = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             (*detail_ptr).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            let mut device = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
 
             if SetupDiGetDeviceInterfaceDetailW(
                 dev_info,
@@ -121,7 +144,7 @@ pub fn enumerate_hid_channels() -> Vec<HidChannel> {
                 Some(detail_ptr),
                 required_size,
                 None,
-                None,
+                Some(&mut device),
             )
             .is_err()
             {
@@ -211,7 +234,7 @@ pub fn enumerate_hid_channels() -> Vec<HidChannel> {
             let _ = CloseHandle(handle);
 
             if ok_attr && ok_caps {
-                channels.push(HidChannel {
+                let mut channel = HidChannel {
                     interface_number: parse_interface_number(&path),
                     path,
                     vendor_id: attrs.VendorID,
@@ -224,7 +247,10 @@ pub fn enumerate_hid_channels() -> Vec<HidChannel> {
                     product_name,
                     manufacturer,
                     serial_number,
-                });
+                    ..Default::default()
+                };
+                usb_parent(device.DevInst, &mut channel);
+                channels.push(channel);
             }
         }
 
@@ -233,7 +259,7 @@ pub fn enumerate_hid_channels() -> Vec<HidChannel> {
     channels
 }
 
-/// 将散落 HID 集合按物理设备聚合（同 VID/PID 聚合为一个逻辑设备）
+/// 以 USB 物理实例合并多个接口，同时保留接在不同端口的同型号外设。
 pub fn group_hid_devices(channels: Vec<HidChannel>) -> Vec<LogicalHidDevice> {
     let mut map: BTreeMap<String, LogicalHidDevice> = BTreeMap::new();
     for ch in channels {
@@ -241,13 +267,21 @@ pub fn group_hid_devices(channels: Vec<HidChannel>) -> Vec<LogicalHidDevice> {
         if ch.vendor_id == 0 {
             continue;
         }
-        // 以 vid:pid + 序列号聚合同设备多 MI 接口（如罗技 Lightspeed 接收器的 MI_00/01/02）
-        let key = if !ch.serial_number.is_empty() && ch.serial_number.len() >= 4 {
-            format!("hid:{:04x}:{:04x}:{}", ch.vendor_id, ch.product_id, ch.serial_number)
+        let key = if let Some(instance) = &ch.usb_instance {
+            format!(
+                "hid:{:04x}:{:04x}:{}",
+                ch.vendor_id,
+                ch.product_id,
+                instance.rsplit('\\').next().unwrap_or(instance)
+            )
+        } else if ch.serial_number.len() >= 4 {
+            format!(
+                "hid:{:04x}:{:04x}:{}",
+                ch.vendor_id, ch.product_id, ch.serial_number
+            )
         } else {
             format!("hid:{:04x}:{:04x}", ch.vendor_id, ch.product_id)
         };
-        let _ = physical_group_key(&ch.path, ch.vendor_id, ch.product_id, &ch.serial_number);
         let entry = map.entry(key.clone()).or_insert_with(|| LogicalHidDevice {
             id: key,
             vendor_id: ch.vendor_id,
@@ -287,6 +321,10 @@ impl Drop for HidHandle {
 }
 
 impl HidHandle {
+    pub(crate) fn raw_handle(&self) -> HANDLE {
+        self.handle
+    }
+
     /// 以读写共享 + OVERLAPPED 打开 HID 通道；若写权限被占用则自动回退只读/Feature 模式
     pub fn open(ch: &HidChannel) -> Result<Self, String> {
         let wide = to_wide_null(&ch.path);
@@ -359,6 +397,7 @@ impl HidHandle {
                 let wait = WaitForSingleObject(event, timeout_ms);
                 if wait != WAIT_OBJECT_0 {
                     let _ = CancelIoEx(self.handle, Some(&ov));
+                    let _ = GetOverlappedResult(self.handle, &ov, &mut written, true);
                     let _ = CloseHandle(event);
                     return Err("WriteFile 超时".into());
                 }
@@ -374,7 +413,11 @@ impl HidHandle {
 
     /// 带超时读取一帧 Input Report
     pub fn read_timeout(&self, timeout_ms: u32) -> Result<Option<Vec<u8>>, String> {
-        let len = if self.input_len > 0 { self.input_len } else { 65 };
+        let len = if self.input_len > 0 {
+            self.input_len
+        } else {
+            65
+        };
         let mut buf = vec![0u8; len];
         unsafe {
             let event = CreateEventW(None, true, false, PCWSTR::null())
@@ -384,7 +427,12 @@ impl HidHandle {
                 ..Default::default()
             };
             let mut read_bytes = 0u32;
-            let res = ReadFile(self.handle, Some(&mut buf), Some(&mut read_bytes), Some(&mut ov));
+            let res = ReadFile(
+                self.handle,
+                Some(&mut buf),
+                Some(&mut read_bytes),
+                Some(&mut ov),
+            );
             if res.is_err() {
                 if GetLastError() != ERROR_IO_PENDING {
                     let _ = CloseHandle(event);

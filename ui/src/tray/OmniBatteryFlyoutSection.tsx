@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { bridgeRequest, useBridgeEvent } from '../hooks/useBridge';
-import type { BatteryDeviceItem } from '../pages/BatteryHubPage';
+import { hasBatteryReading, type BatteryDeviceItem } from '../utils/batteryDevices';
 import './OmniBatteryFlyoutSection.css';
 
 interface OmniFlyoutSummary {
@@ -58,20 +58,22 @@ export const OmniBatteryFlyoutSection: FC<{ onResizeHint?: () => void }> = ({ on
   const { t } = useTranslation();
   const [summary, setSummary] = useState<OmniFlyoutSummary | null>(null);
 
-  const refresh = useCallback(async () => {
-    try {
-      const res = await bridgeRequest<OmniFlyoutSummary>('omni.flyout.getSummary', undefined, { silent: true });
-      if (res) {
+  const refresh = useCallback(() => {
+    return bridgeRequest<OmniFlyoutSummary>('omni.flyout.getSummary', undefined, { silent: true })
+      .then((res) => {
+        if (!res) return;
         setSummary(res);
         onResizeHint?.();
-      }
-    } catch {
-      // Ignore while preloading
-    }
+      })
+      .catch(() => { /* Ignore while preloading */ });
   }, [onResizeHint]);
 
   useEffect(() => {
+    // TrayWindow drops events while hidden, so the cached list can miss USB hotplug or an enable change.
+    const handleShow = () => { void refresh(); };
+    window.addEventListener('tray:show', handleShow);
     void refresh();
+    return () => window.removeEventListener('tray:show', handleShow);
   }, [refresh]);
 
   useBridgeEvent('omni.battery.updated', (raw) => {
@@ -94,7 +96,8 @@ export const OmniBatteryFlyoutSection: FC<{ onResizeHint?: () => void }> = ({ on
   });
 
   if (!summary) return null;
-  const hasBat = summary.batteryEnabled && summary.batteries.length > 0;
+  const batteries = summary.batteryEnabled ? summary.batteries.filter(hasBatteryReading) : [];
+  const hasBat = batteries.length > 0;
   const hasPerf = summary.perfEnabled && summary.perf && typeof summary.perf.physicalPercent === 'number';
   const hasQuickActions =
     (summary.systemAutoEnabled && (summary.displaySnapshots?.morningReady || summary.displaySnapshots?.nightReady)) ||
@@ -106,29 +109,31 @@ export const OmniBatteryFlyoutSection: FC<{ onResizeHint?: () => void }> = ({ on
     <div className="omni-flyout-box">
       {hasBat && (
         <div className="omni-flyout-bat-list">
-          {summary.batteries.slice(0, 6).map((d, idx) => {
-            const off = d.offline || d.capacity == null;
-            const tone = off || d.charging
-              ? 'ok'
-              : (d.capacity! <= 10 ? 'bad' : d.capacity! <= 20 ? 'warn' : 'ok');
+          {batteries.map((d, idx) => {
+            const pct = d.offline ? null : d.capacity;
+            const tone = pct == null ? 'unknown' : d.charging || pct > 20 ? 'ok' : pct <= 10 ? 'bad' : 'warn';
             return (
               <div
                 key={d.id}
-                className={`omni-bat-row${off ? ' off' : ''}`}
+                className={`omni-bat-row${d.offline ? ' off' : ''}`}
                 data-tone={tone}
-                style={{ animationDelay: `${idx * 32 + 25}ms` }}
+                style={{ animationDelay: `${Math.min(idx, 5) * 32 + 25}ms` }}
               >
                 <div className="omni-bat-icon"><SmallDevIcon type={d.deviceType} /></div>
                 <div className="omni-bat-body">
                   <div className="omni-bat-name">
-                    <span>{d.name}</span>
-                    {d.charging && !off && <Zap size={12} className="omni-bat-bolt" />}
+                    <span title={d.name}>{d.name}</span>
+                    {d.charging && !d.offline && <Zap size={12} className="omni-bat-bolt" />}
                   </div>
-                  <div className="omni-bat-track">
-                    <span className="omni-bat-fill" style={{ width: `${d.capacity ?? 0}%` }} />
-                  </div>
+                  {pct != null && (
+                    <div className="omni-bat-track">
+                      <span className="omni-bat-fill" style={{ width: `${pct}%` }} />
+                    </div>
+                  )}
                 </div>
-                <div className="omni-bat-pct">{d.capacity != null ? `${d.capacity}%` : t('omni.bhSleep', 'Sleep')}</div>
+                <div className="omni-bat-pct" style={{ minWidth: '4.6em', whiteSpace: 'nowrap' }}>
+                  {pct != null ? `${d.estimated ? '≈' : ''}${pct}%` : t('omni.bhSleep')}
+                </div>
               </div>
             );
           })}

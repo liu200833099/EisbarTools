@@ -1006,9 +1006,7 @@ if (Test-Path "resources\locales") {
 if (Test-Path "resources\battery_tray") {
     Copy-Item "resources\battery_tray" -Destination $TargetResourcesDir -Recurse -Force
 }
-if (Test-Path "resources\bin\battery_core.dll") {
-    Copy-Item "resources\bin\battery_core.dll" -Destination (Join-Path $StagingDir "battery_core.dll") -Force
-}
+Copy-Item -LiteralPath (Join-Path $ExeDir "battery_core.dll") -Destination $StagingDir -Force -ErrorAction Stop
 Write-Log "已通过白名单注入运行必需资源 (ico, png, scripts/, wallpapers/, sounds/, locales/)"
 
 if (Test-Path "ui/dist") {
@@ -1044,7 +1042,7 @@ $WindowKitExeArtifact = "Tools3000_WindowKit.exe"
 $ClipboardUiDllArtifact = "Tools3000_ClipboardUi.dll"
 
 $RequiredArtifacts = @(
-    $MainExeArtifact, $ServiceExeArtifact, $ViewerExeArtifact, $WindowKitExeArtifact, $ClipboardUiDllArtifact, $CliExeName, "Tools3000Core.dll",
+    $MainExeArtifact, $ServiceExeArtifact, $ViewerExeArtifact, $WindowKitExeArtifact, $ClipboardUiDllArtifact, $CliExeName, "Tools3000Core.dll", "battery_core.dll",
     "LICENSE", "LICENSE-EXCEPTION.md", "THIRD_PARTY_NOTICES.txt", "SBOM.spdx.json",
     "ui\index.html", "plugins\Plugin_Gesture.dll", "plugins\Plugin_Capture.dll",
     "plugins\Plugin_Keycast.dll", "plugins\Plugin_Search.dll",
@@ -1097,6 +1095,7 @@ $OwnedArtifacts = @(
     (Join-Path $StagingDir $WindowKitExeArtifact),
     (Join-Path $StagingDir $ClipboardUiDllArtifact),
     (Join-Path $StagingDir $CliExeName),
+    (Join-Path $StagingDir "battery_core.dll"),
     (Join-Path $StagingDir "Tools3000Core.dll")
 ) + @(Get-ChildItem -LiteralPath (Join-Path $StagingDir "plugins") -Filter "Plugin_*.dll" -File |
     Select-Object -ExpandProperty FullName)

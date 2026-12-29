@@ -171,7 +171,10 @@ fn parse_voltage(p: &[u8]) -> Option<(u8, bool, Option<u16>)> {
     Some((cap, charging, Some(mv)))
 }
 
-fn read_slot_battery(long_h: &HidHandle, device_idx: u8) -> Result<(u8, bool, Option<u16>), String> {
+fn read_slot_battery(
+    long_h: &HidHandle,
+    device_idx: u8,
+) -> Result<(u8, bool, Option<u16>), String> {
     let mut last_err = String::from("no-battery-feature");
     for attempt in 0..2 {
         if attempt > 0 {
@@ -226,7 +229,15 @@ fn scan_receiver_pairings(short_h: &HidHandle, long_h: &HidHandle) -> Vec<Paired
     let ask_reg = |sub: u8| -> Option<Vec<u8>> {
         short_h.drain_input();
         long_h.drain_input();
-        let req = [SHORT_REPORT, DIRECT_INDEX, GET_LONG_REGISTER, PAIRING_REGISTER, sub, 0, 0];
+        let req = [
+            SHORT_REPORT,
+            DIRECT_INDEX,
+            GET_LONG_REGISTER,
+            PAIRING_REGISTER,
+            sub,
+            0,
+            0,
+        ];
         if short_h.write_report(&req, 200).is_err() {
             return None;
         }
@@ -282,7 +293,12 @@ fn scan_receiver_pairings(short_h: &HidHandle, long_h: &HidHandle) -> Vec<Paired
                         _ => format!("Logitech 设备 {:04X}", wpid),
                     };
                 }
-                paired.push(PairedSlot { slot, wpid, kind, name });
+                paired.push(PairedSlot {
+                    slot,
+                    wpid,
+                    kind,
+                    name,
+                });
             }
         }
     }

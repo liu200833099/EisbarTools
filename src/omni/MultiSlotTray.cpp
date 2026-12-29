@@ -32,6 +32,16 @@ void ensureGdiplusStarted() {
     (void)guard;
 }
 
+std::wstring capacityLabel(int capacity, bool estimated) {
+    return capacity < 0 ? L"未上报" : (estimated ? L"≈" : L"") + std::to_wstring(capacity) + L"%";
+}
+
+std::string batteryIconKey(const TrayBatteryBadge& badge) {
+    if (badge.capacity < 0) return "unknown";
+    if (badge.charging) return "chg";
+    return std::to_string(std::clamp(((badge.capacity + 2) / 5) * 5, 0, 100));
+}
+
 std::wstring buildTrayPngFilename(int capacity, bool charging, bool offline, const std::string& deviceType) {
     // 精确对应 BatteryHub tray.js 的文件命名规范：tray[-kind]-<bucket|charging|offline>.png
     std::wstring prefix = L"tray-";
@@ -39,7 +49,7 @@ std::wstring buildTrayPngFilename(int capacity, bool charging, bool offline, con
         deviceType == "controller" || deviceType == "camera") {
         prefix += std::wstring(deviceType.begin(), deviceType.end()) + L"-";
     }
-    if (offline || capacity < 0) return prefix + L"offline.png";
+    if (offline) return prefix + L"offline.png";
     if (charging) return prefix + L"charging.png";
     int bucket = std::clamp(((capacity + 2) / 5) * 5, 0, 100);
     return prefix + std::to_wstring(bucket) + L".png";
@@ -158,7 +168,9 @@ void MultiSlotTrayManager::handleTaskbarCreated() {
 
 bool MultiSlotTrayManager::handleTrayCallback(WPARAM wp, LPARAM lp) {
     UINT evt = LOWORD(lp);
-    int slotIdx = static_cast<int>(wp) - 1000;
+    // NOTIFYICON_VERSION_4 packs the slot ID into lParam, older shells use wParam.
+    const UINT id = HIWORD(lp) ? HIWORD(lp) : static_cast<UINT>(wp);
+    int slotIdx = static_cast<int>(id) - 1000;
     if (slotIdx < 0 || slotIdx >= static_cast<int>(kMaxDeviceSlots)) return false;
 
     if (evt == WM_LBUTTONUP || evt == NIN_SELECT || evt == NIN_KEYSELECT) {
@@ -204,10 +216,10 @@ void MultiSlotTrayManager::rerenderAll() {
         return;
     }
 
-    // 仅展示在线且有电量的设备
+    // 沿用扫描结果的顺序，已上报电量的设备优先占用有限的托盘槽位。
     std::vector<TrayBatteryBadge> active;
     for (const auto& d : devices_) {
-        if (!d.offline && d.capacity >= 0) active.push_back(d);
+        if (!d.offline) active.push_back(d);
     }
 
     if (mode_ == BatteryTrayMode::List) {
@@ -221,12 +233,11 @@ void MultiSlotTrayManager::rerenderAll() {
         std::wstringstream tip;
         for (size_t i = 0; i < active.size(); ++i) {
             if (i > 0) tip << L"\n";
-            tip << utf8ToWide(active[i].name) << L": " << active[i].capacity << L"%";
+            tip << utf8ToWide(active[i].name) << L": "
+                << capacityLabel(active[i].capacity, active[i].estimated);
             if (active[i].charging) tip << L" ⚡";
         }
-        int bucket = std::clamp(((urgent.capacity + 2) / 5) * 5, 0, 100);
-        std::string key = std::string(light_taskbar_ ? "L:" : "D:") + "list:" +
-                          (urgent.charging ? "chg" : std::to_string(bucket));
+        std::string key = std::string(light_taskbar_ ? "L:" : "D:") + "list:" + batteryIconKey(urgent);
         showOrUpdateSlot(0, key, tip.str(), urgent.capacity, urgent.charging, false, "");
         return;
     }
@@ -235,11 +246,9 @@ void MultiSlotTrayManager::rerenderAll() {
     size_t count = (std::min)(active.size(), kMaxDeviceSlots);
     for (size_t i = 0; i < count; ++i) {
         const auto& d = active[i];
-        int bucket = std::clamp(((d.capacity + 2) / 5) * 5, 0, 100);
         std::string typeTag = show_type_ ? d.device_type : "";
-        std::string key = std::string(light_taskbar_ ? "L:" : "D:") + typeTag + ":" +
-                          (d.charging ? "chg" : std::to_string(bucket));
-        std::wstring tip = utf8ToWide(d.name) + L" · " + std::to_wstring(d.capacity) + L"%" +
+        std::string key = std::string(light_taskbar_ ? "L:" : "D:") + typeTag + ":" + batteryIconKey(d);
+        std::wstring tip = utf8ToWide(d.name) + L" · " + capacityLabel(d.capacity, d.estimated) +
                            (d.charging ? L" (充电中)" : L"");
         showOrUpdateSlot(i, key, tip, d.capacity, d.charging, false, typeTag);
     }
@@ -267,7 +276,7 @@ void MultiSlotTrayManager::showOrUpdateSlot(
     nid.cbSize = sizeof(nid);
     nid.hWnd = msg_hwnd_;
     nid.uID = static_cast<UINT>(1000 + index);
-    nid.uFlags = NIF_GUID | NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    nid.uFlags = NIF_GUID | NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
     nid.guidItem = slotGuid(index);
     nid.uCallbackMessage = callback_msg_;
     nid.hIcon = icon;
@@ -299,7 +308,8 @@ HICON MultiSlotTrayManager::acquireIcon(
     if (it != icon_cache_.end()) return it->second;
 
     HICON h = nullptr;
-    if (!assets_root_.empty()) {
+    // PNG 素材仅有百分比和离线状态，在线但未上报时绘制独立的横线标记。
+    if (!assets_root_.empty() && (capacity >= 0 || offline)) {
         std::filesystem::path subDir = light_taskbar_ ? L"tray-light" : L"tray";
         std::wstring fileName = buildTrayPngFilename(capacity, charging, offline, deviceType);
         h = loadPngAsIcon(std::filesystem::path(assets_root_) / subDir / fileName);
@@ -366,7 +376,12 @@ HICON MultiSlotTrayManager::renderDynamicBatteryIcon(
     int clamped = std::clamp(capacity, 0, 100);
     int innerMaxH = 18;
     int fillH = (clamped * innerMaxH + 50) / 100;
-    if (fillH > 0) {
+    if (capacity < 0 && !offline) {
+        HBRUSH dash = CreateSolidBrush(fillColor);
+        RECT mark = {10, 16, 22, 20};
+        FillRect(memDc, &mark, dash);
+        DeleteObject(dash);
+    } else if (fillH > 0) {
         HBRUSH fBrush = CreateSolidBrush(fillColor);
         RECT fRect = {9, 27 - fillH, 23, 27};
         FillRect(memDc, &fRect, fBrush);

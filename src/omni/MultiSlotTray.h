@@ -11,7 +11,7 @@ namespace omnitool::tray {
 
 /// 托盘显示模式（对齐 BatteryHub src/main/tray.js）
 enum class BatteryTrayMode {
-    PerDevice = 0, // 每台在线无线外设在任务栏占一个独立图标
+    PerDevice = 0, // 每台在线外设在任务栏占一个独立图标
     List = 1,      // 合并到单一图标（悬停 Tooltip + 点击弹出 Flyout）
 };
 
@@ -21,6 +21,7 @@ struct TrayBatteryBadge {
     std::string name;
     std::string device_type; // mouse / keyboard / headset / controller / camera / laptop / battery
     int capacity = -1;       // 0..100, -1=未知
+    bool estimated = false;
     bool charging = false;
     bool offline = false;
 };

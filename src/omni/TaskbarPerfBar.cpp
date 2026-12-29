@@ -19,6 +19,11 @@ namespace {
 constexpr wchar_t kWidgetClass[] = L"EisbarToolsDesktopWidget";
 constexpr UINT_PTR kZOrderTimer = 102;
 constexpr int kDragThreshold = 4;
+constexpr float kVerticalPadding = 11.0f;
+constexpr float kBatteryHeaderHeight = 18.0f;
+constexpr float kBatteryRowHeight = 28.0f;
+constexpr float kSectionGap = 12.0f;
+constexpr float kPerfHeight = 44.0f;
 
 enum MenuCmd : UINT {
     kCmdRefreshBat = 3001,
@@ -181,24 +186,33 @@ bool TaskbarPerfBar::queryLightMode() const {
     return (rc == ERROR_SUCCESS) && (val == 1);
 }
 
-SIZE TaskbarPerfBar::computeDesiredSize(float scale) const {
-    const float logicalW = 224.0f;
-    float logicalH = 22.0f; // 顶底内边距
+size_t TaskbarPerfBar::visibleBatteryCount(int availableHeightPx) const {
+    if (!cfg_.show_battery_pills || batteries_.empty()) return 0;
+    const float fixedHeight = 2.0f * kVerticalPadding + kBatteryHeaderHeight +
+                              (cfg_.show_perf ? kSectionGap + kPerfHeight : 0.0f);
+    // 窗口尺寸取整到像素，绘制时允许半个像素的舍入误差。
+    const float rowSpace = (static_cast<float>(availableHeightPx) + 0.5f) / dpi_scale_ - fixedHeight;
+    const size_t limit = static_cast<size_t>((std::max)(1.0f, rowSpace / kBatteryRowHeight));
+    return (std::min)(batteries_.size(), limit);
+}
 
-    const size_t batCount = cfg_.show_battery_pills ? (std::min)(batteries_.size(), size_t(5)) : 0;
+SIZE TaskbarPerfBar::computeDesiredSize(int availableHeightPx) const {
+    const float logicalW = 224.0f;
+    float logicalH = 2.0f * kVerticalPadding;
+
+    const size_t batCount = visibleBatteryCount(availableHeightPx);
     if (batCount > 0) {
-        logicalH += 18.0f; // 标题行
-        logicalH += static_cast<float>(batCount) * 28.0f;
+        logicalH += kBatteryHeaderHeight + static_cast<float>(batCount) * kBatteryRowHeight;
     }
     if (cfg_.show_perf) {
-        if (batCount > 0) logicalH += 12.0f; // 分隔线留白
-        logicalH += 44.0f;                   // 紧凑双指标行（内存 / 提交 / CPU）
+        if (batCount > 0) logicalH += kSectionGap;
+        logicalH += kPerfHeight;
     }
     if (logicalH < 56.0f) logicalH = 56.0f;
 
     return {
-        static_cast<LONG>(std::lround(logicalW * scale)),
-        static_cast<LONG>(std::lround(logicalH * scale)),
+        static_cast<LONG>(std::lround(logicalW * dpi_scale_)),
+        static_cast<LONG>(std::lround(logicalH * dpi_scale_)),
     };
 }
 
@@ -316,9 +330,8 @@ void TaskbarPerfBar::updateMetrics(
 }
 
 void TaskbarPerfBar::updateBatteries(const std::vector<TaskbarBatteryPill>& pills) {
-    size_t oldCount = (std::min)(batteries_.size(), size_t(5));
+    const size_t oldCount = batteries_.size();
     batteries_ = pills;
-    size_t newCount = (std::min)(batteries_.size(), size_t(5));
     if (!shouldBeVisible()) {
         destroy();
         return;
@@ -327,7 +340,7 @@ void TaskbarPerfBar::updateBatteries(const std::vector<TaskbarBatteryPill>& pill
         create(cfg_, callbacks_);
         return;
     }
-    if (oldCount != newCount) {
+    if (oldCount != batteries_.size()) {
         repositionAndRender(true);
     } else {
         renderLayered();
@@ -395,10 +408,10 @@ void TaskbarPerfBar::repositionAndRender(bool forceRepaint) {
     light_mode_ = newLight;
     dpi_scale_ = newScale;
 
-    SIZE sz = computeDesiredSize(dpi_scale_);
+    int margin = static_cast<int>(std::lround(16.0f * dpi_scale_));
+    SIZE sz = computeDesiredSize(mon.work.bottom - mon.work.top - 2 * margin);
     int w = sz.cx;
     int h = sz.cy;
-    int margin = static_cast<int>(std::lround(16.0f * dpi_scale_));
 
     int x = mon.work.right - w - margin;
     int y = mon.work.top + margin;
@@ -501,40 +514,51 @@ void TaskbarPerfBar::renderLayered() {
         fmtRight.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
 
         const float padX = 13.0f * s;
-        float curY = 11.0f * s;
+        float curY = kVerticalPadding * s;
         battery_section_bottom_px_ = 0.0f;
 
-        // ── 区块 1：无线外设电量列表 ──
-        const size_t batCount = cfg_.show_battery_pills ? (std::min)(batteries_.size(), size_t(5)) : 0;
+        // ── 区块 1：外设电量列表 ──
+        const size_t batCount = visibleBatteryCount(h);
         if (batCount > 0) {
             Gdiplus::SolidBrush hdrBr(titleInk);
             Gdiplus::RectF rHdr(padX, curY, static_cast<float>(w) - padX * 2.0f, 15.0f * s);
-            g.DrawString(L"外设电量", -1, &headerFont, rHdr, &fmtLeft, &hdrBr);
-            curY += 18.0f * s;
+            std::wstring heading = L"外设电量";
+            if (batCount < batteries_.size()) {
+                heading += L"  " + std::to_wstring(batCount) + L"/" + std::to_wstring(batteries_.size());
+            }
+            g.DrawString(heading.c_str(), -1, &headerFont, rHdr, &fmtLeft, &hdrBr);
+            curY += kBatteryHeaderHeight * s;
 
             Gdiplus::SolidBrush nameBr(primaryInk);
             Gdiplus::SolidBrush trackBr(trackCol);
             for (size_t i = 0; i < batCount; ++i) {
                 const auto& b = batteries_[i];
-                const int cap = std::clamp(b.capacity, 0, 100);
-                const Gdiplus::Color col = batteryColor(cap, b.charging);
+                const int cap = b.capacity;
+                const bool reported = cap >= 0 && cap <= 100;
 
                 // 设备线稿小图标
                 drawDeviceGlyph(g, b.device_type, padX, curY + 2.0f * s, s, primaryInk);
 
                 // 设备名称 + 右侧百分比
                 const float nameX = padX + 19.0f * s;
-                const float pctW = 42.0f * s;
+                const float pctW = (reported ? 52.0f : 48.0f) * s;
                 const float nameW = static_cast<float>(w) - nameX - padX - pctW - 4.0f * s;
                 std::wstring wName = utf8ToWide(b.name);
                 if (b.charging) wName += L" ⚡";
                 Gdiplus::RectF rName(nameX, curY, nameW, 15.0f * s);
                 g.DrawString(wName.c_str(), -1, &nameFont, rName, &fmtLeft, &nameBr);
 
-                wchar_t pctBuf[16] = {};
-                swprintf_s(pctBuf, L"%d%%", cap);
-                Gdiplus::SolidBrush pctBr(cap <= 20 && !b.charging ? col : primaryInk);
                 Gdiplus::RectF rPct(static_cast<float>(w) - padX - pctW, curY, pctW, 15.0f * s);
+                if (!reported) {
+                    g.DrawString(L"未上报", -1, &nameFont, rPct, &fmtRight, &hdrBr);
+                    curY += kBatteryRowHeight * s;
+                    continue;
+                }
+
+                const Gdiplus::Color col = batteryColor(cap, b.charging);
+                wchar_t pctBuf[16] = {};
+                swprintf_s(pctBuf, b.estimated ? L"≈%d%%" : L"%d%%", cap);
+                Gdiplus::SolidBrush pctBr(cap <= 20 && !b.charging ? col : primaryInk);
                 g.DrawString(pctBuf, -1, &pctFont, rPct, &fmtRight, &pctBr);
 
                 // 精致圆角细进度条
@@ -551,7 +575,7 @@ void TaskbarPerfBar::renderLayered() {
                 Gdiplus::SolidBrush fillBr(col);
                 g.FillPath(&fillBr, &fp);
 
-                curY += 28.0f * s;
+                curY += kBatteryRowHeight * s;
             }
             battery_section_bottom_px_ = curY;
         }

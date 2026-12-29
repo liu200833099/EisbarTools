@@ -612,6 +612,22 @@ set(HOST_OTHER_SOURCES
 )
 add_executable(Tools3000 WIN32 ${HOST_OTHER_SOURCES} $<TARGET_OBJECTS:ui_objects>)
 add_dependencies(Tools3000 tools3000_clipboard_rs_target tools3000_kbd_remap_rs_target)
+
+# Cargo tracks Rust source changes independently, even when the host needs no relink.
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{USERPROFILE}/.cargo/bin" REQUIRED)
+set(BATTERY_CRATE "${CMAKE_SOURCE_DIR}/src/omni/rust_battery_core")
+add_custom_target(tools3000_battery_core
+    COMMAND "${CARGO_EXECUTABLE}" build --lib --release --locked --target "${RUSTC_TARGET_TRIPLE}"
+        --target-dir "${BATTERY_CRATE}/target"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:Tools3000>"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${BATTERY_CRATE}/target/${RUSTC_TARGET_TRIPLE}/release/battery_core.dll"
+        "$<TARGET_FILE_DIR:Tools3000>/battery_core.dll"
+    WORKING_DIRECTORY "${BATTERY_CRATE}"
+    COMMENT "Building peripheral battery engine for ${RUSTC_TARGET_TRIPLE}..."
+    VERBATIM
+)
+add_dependencies(Tools3000 tools3000_battery_core)
 set_target_properties(Tools3000 PROPERTIES OUTPUT_NAME "EisbarTools")
 tools3000_add_version_resource(Tools3000 "EisbarTools All-in-One Productivity Suite" "EisbarTools.exe" VFT_APP)
 target_include_directories(Tools3000 PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -649,8 +665,6 @@ add_custom_command(TARGET Tools3000 POST_BUILD
     COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/scripts/sync-delayed-dlls.ps1"
         -TargetDir "$<TARGET_FILE_DIR:Tools3000>"
         -SearchDirs "${CMAKE_SOURCE_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}/$<$<CONFIG:Debug>:debug/>bin;${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}/$<$<CONFIG:Debug>:debug/>bin;$<TARGET_FILE_DIR:Plugin_Capture>"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_SOURCE_DIR}/resources/bin/battery_core.dll" "$<TARGET_FILE_DIR:Tools3000>/battery_core.dll"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_SOURCE_DIR}/resources/battery_tray" "$<TARGET_FILE_DIR:Tools3000>/resources/battery_tray"
     COMMENT "Deploying validated plugin bundle and delayed DLL dependencies beside Tools3000..."
@@ -1102,8 +1116,10 @@ endif()
 
 # ── 安装规则 ──────────────────────────────────────────────────────────────────
 install(TARGETS Tools3000 Tools3000_Service Tools3000Core RUNTIME DESTINATION bin)
+install(FILES "$<TARGET_FILE_DIR:Tools3000>/battery_core.dll" DESTINATION bin)
 install(TARGETS Plugin_Gesture Plugin_Capture Plugin_Keycast Plugin_Search Plugin_DialogEnhancer RUNTIME DESTINATION bin/plugins)
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/resources/" DESTINATION bin/resources
+    PATTERN "battery_core.dll" EXCLUDE
     PATTERN "*.py" EXCLUDE
     PATTERN "*.ps1" EXCLUDE
     PATTERN "installer" EXCLUDE

@@ -164,6 +164,7 @@ end;
 function IsEisbarToolsRunning(): Boolean;
 begin
   Result :=
+    CheckForMutexes('Local\Tools3000_SingleInstance_Mutex') or
     CheckForMutexes('Local\EisbarTools_SingleInstance_Mutex') or
     CheckForMutexes('Global\EisbarTools_SingleInstance_Mutex') or
     CheckForMutexes('EisbarTools_SingleInstance_Mutex');

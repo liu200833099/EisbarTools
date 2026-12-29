@@ -4,10 +4,10 @@
 use crate::types::{infer_device_type, now_ms, BatteryDeviceSnapshot};
 use std::collections::HashSet;
 use windows::core::{GUID, PCWSTR};
-use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothLEDevice};
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristicUuids, GattCommunicationStatus, GattServiceUuids,
 };
+use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothLEDevice};
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_PropertyW, CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_SizeW,
@@ -57,7 +57,10 @@ fn extract_ble_mac(instance_id: &str) -> Option<(String, u64)> {
         return None;
     }
     let after = &upper["BTHLE\\DEV_".len()..];
-    let hex: String = after.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    let hex: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
     if hex.len() != 12 {
         return None;
     }
@@ -66,7 +69,10 @@ fn extract_ble_mac(instance_id: &str) -> Option<(String, u64)> {
 }
 
 fn read_ble_gatt_battery(addr: u64) -> Option<u8> {
-    let device = BluetoothLEDevice::FromBluetoothAddressAsync(addr).ok()?.get().ok()?;
+    let device = BluetoothLEDevice::FromBluetoothAddressAsync(addr)
+        .ok()?
+        .get()
+        .ok()?;
     let services_res = device
         .GetGattServicesForUuidAsync(GattServiceUuids::Battery().ok()?)
         .ok()?
@@ -139,7 +145,11 @@ pub fn scan_ble_gatt_batteries(skip_macs: &HashSet<String>) -> Vec<BatteryDevice
                         let wid = to_wide_null(&id);
                         let mut node = 0u32;
                         let name = if unsafe {
-                            CM_Locate_DevNodeW(&mut node, PCWSTR(wid.as_ptr()), CM_LOCATE_DEVNODE_NORMAL)
+                            CM_Locate_DevNodeW(
+                                &mut node,
+                                PCWSTR(wid.as_ptr()),
+                                CM_LOCATE_DEVNODE_NORMAL,
+                            )
                         } == CR_SUCCESS
                         {
                             read_name(node)

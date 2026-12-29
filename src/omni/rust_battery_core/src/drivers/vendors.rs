@@ -4,11 +4,17 @@
 //! Cherry、Kysona、Bloody、Sinowealth、Compx 及标准 HID 电池页。
 
 use crate::hid_win::HidHandle;
-use crate::types::{infer_device_type, now_ms, BatteryDeviceSnapshot, HidChannel, LogicalHidDevice};
+use crate::types::{
+    infer_device_type, now_ms, BatteryDeviceSnapshot, HidChannel, LogicalHidDevice,
+};
 use std::thread;
 use std::time::Duration;
 
-fn find_channel<'a>(dev: &'a LogicalHidDevice, page: u16, usage: Option<u16>) -> Option<&'a HidChannel> {
+fn find_channel<'a>(
+    dev: &'a LogicalHidDevice,
+    page: u16,
+    usage: Option<u16>,
+) -> Option<&'a HidChannel> {
     dev.channels
         .iter()
         .find(|c| c.usage_page == page && usage.map_or(true, |u| c.usage == u))
@@ -24,7 +30,7 @@ fn find_vendor_channels(dev: &LogicalHidDevice) -> Vec<&HidChannel> {
     list
 }
 
-fn make_snap(
+pub(super) fn make_snap(
     dev: &LogicalHidDevice,
     driver_id: &str,
     hint: Option<&str>,
@@ -43,7 +49,7 @@ fn make_snap(
         name,
         transport: "hid".into(),
         driver_id: driver_id.into(),
-        capacity: cap.map(|v| v.min(100)),
+        capacity: cap.filter(|&level| level <= 100),
         charging,
         offline,
         voltage_mv: None,
@@ -61,13 +67,13 @@ fn razer_tx_id(pid: u16) -> Option<u8> {
     // 来源于 BatteryHub razer-devices.js + OpenRazer
     match pid {
         // 0x1F 族（多数无线接收器与新鼠标/键盘）
-        0x007a | 0x007b | 0x007c | 0x007d | 0x0083 | 0x0084 | 0x0086 | 0x0088 | 0x008f
-        | 0x0090 | 0x0094 | 0x0095 | 0x0096 | 0x0098 | 0x0099 | 0x009a | 0x009c | 0x009e
-        | 0x00a1 | 0x00a3 | 0x00a4 | 0x00a5 | 0x00a6 | 0x00a7 | 0x00a8 | 0x00aa | 0x00ab
-        | 0x00b0 | 0x00b1 | 0x00b2 | 0x00b3 | 0x00b6 | 0x00b7 | 0x00b8 | 0x00b9 | 0x00ba
-        | 0x00bb | 0x00bc | 0x00bd | 0x00be | 0x00bf | 0x00c0 | 0x00c1 | 0x00c2 | 0x00c3
-        | 0x00c4 | 0x00c5 | 0x025a | 0x025c | 0x025e | 0x026c | 0x026d | 0x0271 | 0x0272
-        | 0x028d | 0x029c | 0x02a1 => Some(0x1f),
+        0x007a | 0x007b | 0x007c | 0x007d | 0x0083 | 0x0084 | 0x0086 | 0x0088 | 0x008f | 0x0090
+        | 0x0094 | 0x0095 | 0x0096 | 0x0098 | 0x0099 | 0x009a | 0x009c | 0x009e | 0x00a1
+        | 0x00a3 | 0x00a4 | 0x00a5 | 0x00a6 | 0x00a7 | 0x00a8 | 0x00aa | 0x00ab | 0x00b0
+        | 0x00b1 | 0x00b2 | 0x00b3 | 0x00b6 | 0x00b7 | 0x00b8 | 0x00b9 | 0x00ba | 0x00bb
+        | 0x00bc | 0x00bd | 0x00be | 0x00bf | 0x00c0 | 0x00c1 | 0x00c2 | 0x00c3 | 0x00c4
+        | 0x00c5 | 0x025a | 0x025c | 0x025e | 0x026c | 0x026d | 0x0271 | 0x0272 | 0x028d
+        | 0x029c | 0x02a1 => Some(0x1f),
         // 0x3F 族（旧款 Mamba / Lancehead 等）
         0x0045 | 0x0046 | 0x0059 | 0x005a | 0x006f | 0x0070 | 0x0072 | 0x0073 => Some(0x3f),
         _ => None,
@@ -117,7 +123,12 @@ fn razer_ask(h: &HidHandle, tx_id: u8, cmd_id: u8) -> Result<[u8; 80], String> {
 fn probe_razer(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
     let tx_id = razer_tx_id(dev.product_id)?;
     let mut ordered: Vec<&HidChannel> = dev.channels.iter().collect();
-    ordered.sort_by_key(|c| (c.interface_number, !(c.usage_page == 0x01 && c.usage == 0x02)));
+    ordered.sort_by_key(|c| {
+        (
+            c.interface_number,
+            !(c.usage_page == 0x01 && c.usage == 0x02),
+        )
+    });
     for ch in ordered {
         let Ok(h) = HidHandle::open(ch) else { continue };
         match razer_ask(&h, tx_id, 0x80) {
@@ -126,7 +137,9 @@ fn probe_razer(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
                     return Some(make_snap(dev, "razer", None, None, false, true));
                 }
                 let cap = ((level[1] as u32 * 100 + 127) / 255).min(100) as u8;
-                let charging = razer_ask(&h, tx_id, 0x84).map(|a| a[1] != 0).unwrap_or(false);
+                let charging = razer_ask(&h, tx_id, 0x84)
+                    .map(|a| a[1] != 0)
+                    .unwrap_or(false);
                 return Some(make_snap(dev, "razer", None, Some(cap), charging, false));
             }
             Err(e) if e == "offline" => {
@@ -165,8 +178,19 @@ fn probe_sony(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
                     let level = (f[i] & 0x0f).min(10);
                     let state = (f[i] >> 4) & 0x0f;
                     let charging = state == 1;
-                    let cap = if state == 2 { 100 } else { ((level as u16 * 10) + 5).min(100) as u8 };
-                    return Some(make_snap(dev, "playstation", Some("controller"), Some(cap), charging, false));
+                    let cap = if state == 2 {
+                        100
+                    } else {
+                        ((level as u16 * 10) + 5).min(100) as u8
+                    };
+                    return Some(make_snap(
+                        dev,
+                        "playstation",
+                        Some("controller"),
+                        Some(cap),
+                        charging,
+                        false,
+                    ));
                 }
             } else if is_ds4 {
                 let idx = if f.first() == Some(&0x01) && f.len() > 30 {
@@ -179,8 +203,19 @@ fn probe_sony(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
                 if let Some(i) = idx {
                     let level = (f[i] & 0x0f).min(10);
                     let cable = (f[i] & 0x10) != 0;
-                    let cap = if cable && level >= 10 { 100 } else { (level * 10).min(100) };
-                    return Some(make_snap(dev, "playstation", Some("controller"), Some(cap), cable && cap < 100, false));
+                    let cap = if cable && level >= 10 {
+                        100
+                    } else {
+                        (level * 10).min(100)
+                    };
+                    return Some(make_snap(
+                        dev,
+                        "playstation",
+                        Some("controller"),
+                        Some(cap),
+                        cable && cap < 100,
+                        false,
+                    ));
                 }
             }
         }
@@ -198,7 +233,11 @@ fn probe_controllers(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
         let rid = if dev.product_id == 0x2501 { 0x03 } else { 0x00 };
         let req = [rid, 0x5a, 0xa5, 0x01, 0x02, 0x03];
         if let Ok((cap, chg)) = h.exchange(&req, 600, |f| {
-            let r = if f.len() > 12 && f[1] == 0x5a && f[2] == 0xa5 { &f[1..] } else { f };
+            let r = if f.len() > 12 && f[1] == 0x5a && f[2] == 0xa5 {
+                &f[1..]
+            } else {
+                f
+            };
             if r.len() < 12 || r[0] != 0x5a || r[1] != 0xa5 || r[2] != 0x01 {
                 return Ok(None);
             }
@@ -215,7 +254,14 @@ fn probe_controllers(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
             }
             Ok(None)
         }) {
-            return Some(make_snap(dev, "controllers", Some("controller"), Some(cap), chg, false));
+            return Some(make_snap(
+                dev,
+                "controllers",
+                Some("controller"),
+                Some(cap),
+                chg,
+                false,
+            ));
         }
     }
 
@@ -229,7 +275,14 @@ fn probe_controllers(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
                     let lv = f[14] & 0x7f;
                     if (1..=100).contains(&lv) {
                         let chg = lv < 100 && (f[14] & 0x80) != 0;
-                        return Some(make_snap(dev, "controllers", Some("controller"), Some(lv), chg, false));
+                        return Some(make_snap(
+                            dev,
+                            "controllers",
+                            Some("controller"),
+                            Some(lv),
+                            chg,
+                            false,
+                        ));
                     }
                 }
             }
@@ -252,7 +305,14 @@ fn probe_controllers(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
                         1 => 25,
                         _ => 5,
                     };
-                    return Some(make_snap(dev, "nintendo", Some("controller"), Some(cap), charging, false));
+                    return Some(make_snap(
+                        dev,
+                        "nintendo",
+                        Some("controller"),
+                        Some(cap),
+                        charging,
+                        false,
+                    ));
                 }
             }
         }
@@ -273,7 +333,11 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
             req[1] = 0x12;
             req[2] = 0x07;
             if let Ok((cap, chg)) = h.exchange(&req, 350, |f| {
-                let r = if f.len() > 6 && f[1] == 0x12 && f[2] == 0x07 { &f[1..] } else { f };
+                let r = if f.len() > 6 && f[1] == 0x12 && f[2] == 0x07 {
+                    &f[1..]
+                } else {
+                    f
+                };
                 if r.len() >= 6 && r[0] == 0x12 && r[1] == 0x07 && r[4] >= 1 && r[4] <= 100 {
                     return Ok(Some((r[4], r[3] == 1)));
                 }
@@ -334,9 +398,15 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
     if let Some(ch) = find_channel(dev, 0xff1c, Some(0x0092)) {
         if let Ok(h) = HidHandle::open(ch) {
             let reqs: &[[u8; 8]] = if dev.vendor_id == 0x046a {
-                &[[0x04, 0x72, 0x00, 0x1a, 0x03, 0x00, 0x00, 0x55], [0x04, 0x00, 0x00, 0x1a, 0x06, 0, 0, 0]]
+                &[
+                    [0x04, 0x72, 0x00, 0x1a, 0x03, 0x00, 0x00, 0x55],
+                    [0x04, 0x00, 0x00, 0x1a, 0x06, 0, 0, 0],
+                ]
             } else {
-                &[[0x04, 0x00, 0x00, 0x1a, 0x06, 0, 0, 0], [0x04, 0x20, 0x00, 0x1a, 0x06, 0, 0, 0]]
+                &[
+                    [0x04, 0x00, 0x00, 0x1a, 0x06, 0, 0, 0],
+                    [0x04, 0x20, 0x00, 0x1a, 0x06, 0, 0, 0],
+                ]
             };
             for req in reqs {
                 if let Ok(res) = h.exchange(req, 500, |f| {
@@ -349,7 +419,9 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
                     Ok(None)
                 }) {
                     return match res {
-                        Some((cap, chg)) => Some(make_snap(dev, "akko", None, Some(cap), chg, false)),
+                        Some((cap, chg)) => {
+                            Some(make_snap(dev, "akko", None, Some(cap), chg, false))
+                        }
                         None => Some(make_snap(dev, "akko", None, None, false, true)),
                     };
                 }
@@ -358,7 +430,9 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
     }
 
     // 4.5 Darmoshark (0x248A, 0x008C/0x0001 Feature Report 0x51, 21B)
-    if dev.vendor_id == 0x248a && matches!(dev.product_id, 0xff10 | 0xff12 | 0xff18 | 0xff30 | 0xff31) {
+    if dev.vendor_id == 0x248a
+        && matches!(dev.product_id, 0xff10 | 0xff12 | 0xff18 | 0xff30 | 0xff31)
+    {
         if let Some(ch) = find_channel(dev, 0x008c, Some(0x0001)) {
             if let Ok(h) = HidHandle::open(ch) {
                 if matches!(dev.product_id, 0xff30 | 0xff31) {
@@ -375,8 +449,20 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
                     if h.send_feature_report(&req).is_ok() {
                         thread::sleep(Duration::from_millis(80));
                         if let Ok(f) = h.get_feature_report(0x51, 21) {
-                            if f.len() >= 12 && f[0] == 0x51 && f[1] == 0x06 && f[2] == 1 && (1..=100).contains(&f[11]) {
-                                return Some(make_snap(dev, "darmoshark", Some("mouse"), Some(f[11]), false, false));
+                            if f.len() >= 12
+                                && f[0] == 0x51
+                                && f[1] == 0x06
+                                && f[2] == 1
+                                && (1..=100).contains(&f[11])
+                            {
+                                return Some(make_snap(
+                                    dev,
+                                    "darmoshark",
+                                    Some("mouse"),
+                                    Some(f[11]),
+                                    false,
+                                    false,
+                                ));
                             }
                         }
                     }
@@ -386,7 +472,12 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
     }
 
     // 4.6 Rapoo VT 二代 / MT760 (0x24AE, 0xFF00/0x0002 + 0x000E)
-    if dev.vendor_id == 0x24ae && matches!(dev.product_id, 0x1413 | 0x1417 | 0x14a1 | 0x14a9 | 0x4613 | 0x46a1 | 0x186a) {
+    if dev.vendor_id == 0x24ae
+        && matches!(
+            dev.product_id,
+            0x1413 | 0x1417 | 0x14a1 | 0x14a9 | 0x4613 | 0x46a1 | 0x186a
+        )
+    {
         if let Some(status_ch) = find_channel(dev, 0xff00, Some(0x0002)) {
             if let Ok(sh) = HidHandle::open(status_ch) {
                 if dev.product_id != 0x186a {
@@ -402,11 +493,34 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
                 }
                 for _ in 0..8 {
                     if let Ok(Some(f)) = sh.read_timeout(120) {
-                        if f.len() >= 7 && f[0] == 0xbb && f[1] == 0xb0 && f[5] == 1 && (1..=100).contains(&f[6]) {
-                            return Some(make_snap(dev, "rapoo", Some("mouse"), Some(f[6]), false, false));
+                        if f.len() >= 7
+                            && f[0] == 0xbb
+                            && f[1] == 0xb0
+                            && f[5] == 1
+                            && (1..=100).contains(&f[6])
+                        {
+                            return Some(make_snap(
+                                dev,
+                                "rapoo",
+                                Some("mouse"),
+                                Some(f[6]),
+                                false,
+                                false,
+                            ));
                         }
-                        if f.len() >= 9 && f[0] == 0x07 && matches!(f[1] & 0xf0, 0x10 | 0x20) && (2..=100).contains(&f[8]) {
-                            return Some(make_snap(dev, "rapoo", Some("mouse"), Some(f[8]), (f[7] & 0x02) != 0, false));
+                        if f.len() >= 9
+                            && f[0] == 0x07
+                            && matches!(f[1] & 0xf0, 0x10 | 0x20)
+                            && (2..=100).contains(&f[8])
+                        {
+                            return Some(make_snap(
+                                dev,
+                                "rapoo",
+                                Some("mouse"),
+                                Some(f[8]),
+                                (f[7] & 0x02) != 0,
+                                false,
+                            ));
                         }
                     }
                 }
@@ -420,46 +534,32 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
             if let Ok(h) = HidHandle::open(ch) {
                 let req = [0x0eu8, 0x50];
                 if let Ok((cap, chg)) = h.exchange(&req, 500, |f| {
-                    if f.len() >= 6 && f[0] == 0x0e && f[1] == 0x50 && (1..=4).contains(&f[4]) && (1..=3).contains(&f[5]) {
+                    if f.len() >= 6
+                        && f[0] == 0x0e
+                        && f[1] == 0x50
+                        && (1..=4).contains(&f[4])
+                        && (1..=3).contains(&f[5])
+                    {
                         let levels = [0u8, 15, 30, 50, 100];
                         return Ok(Some((levels[f[4] as usize], f[5] == 2)));
                     }
                     Ok(None)
                 }) {
-                    return Some(make_snap(dev, "corsair-nxp", Some("keyboard"), Some(cap), chg, false));
+                    return Some(make_snap(
+                        dev,
+                        "corsair-nxp",
+                        Some("keyboard"),
+                        Some(cap),
+                        chg,
+                        false,
+                    ));
                 }
             }
         }
     }
 
-    // 4.8 1EA7 / 0xFFB5:0x0001 (8B 寄存器读 0xB5 0x05)
-    if matches!(dev.vendor_id, 0x1ea7 | 0x05ac) {
-        if let Some(ch) = find_channel(dev, 0xffb5, Some(0x0001)) {
-            if let Ok(h) = HidHandle::open(ch) {
-                let req = [0xb5u8, 0x05, 0, 0, 0, 0, 0, 0];
-                if let Ok(cap) = h.exchange(&req, 400, |f| {
-                    if f.len() >= 8 && f[0] == 0xb5 {
-                        let lv = if f[1] == 0x05 && f[2] == 0x94 {
-                            Some(f[6])
-                        } else if f[1] == 0x67 {
-                            Some(f[7])
-                        } else {
-                            None
-                        };
-                        if let Some(v) = lv {
-                            if (1..=100).contains(&v) {
-                                return Ok(Some(v));
-                            }
-                        }
-                    }
-                    Ok(None)
-                }) {
-                    let hint = if dev.vendor_id == 0x05ac { Some("keyboard") } else { Some("mouse") };
-                    return Some(make_snap(dev, "ffb5-24g", hint, Some(cap), false, false));
-                }
-            }
-        }
-    }
+    // 京造 HS6209 的 B5 01 在充电、拔线、唤醒后均返回 0x38，无法验证其为电量。
+    // FFB5:0001 的 B5 05 94 和 B5 67 也没有通用百分比字段，仅使用标准电量来源。
 
     // 4.8.1 ATK Holtek 1K/8K Nano Dongle (0x373B: 10F0/10F1/1178, 0xFF10/0x0001)
     if dev.vendor_id == 0x373b && matches!(dev.product_id, 0x10f0 | 0x10f1 | 0x1178) {
@@ -472,11 +572,25 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
                         if let Ok(Some(f)) = h.read_timeout(120) {
                             if f.len() >= 9 && f[0] == 0x82 {
                                 if f.len() >= 10 && f[9] == 0 {
-                                    return Some(make_snap(dev, "atk-holtek", Some("mouse"), None, false, true));
+                                    return Some(make_snap(
+                                        dev,
+                                        "atk-holtek",
+                                        Some("mouse"),
+                                        None,
+                                        false,
+                                        true,
+                                    ));
                                 }
                                 let lv = f[8] & 0x7f;
                                 if (1..=100).contains(&lv) {
-                                    return Some(make_snap(dev, "atk-holtek", Some("mouse"), Some(lv), f[8] >= 0x80, false));
+                                    return Some(make_snap(
+                                        dev,
+                                        "atk-holtek",
+                                        Some("mouse"),
+                                        Some(lv),
+                                        f[8] >= 0x80,
+                                        false,
+                                    ));
                                 }
                             }
                         }
@@ -500,10 +614,24 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
                     if let Ok(Some(f)) = in_h.read_timeout(120) {
                         if f.len() >= 4 && f[0] == 0x06 && f[1] == 0x56 {
                             if f[2] == 0xff {
-                                return Some(make_snap(dev, "bloody", Some("mouse"), None, false, true));
+                                return Some(make_snap(
+                                    dev,
+                                    "bloody",
+                                    Some("mouse"),
+                                    None,
+                                    false,
+                                    true,
+                                ));
                             }
                             if (1..=100).contains(&f[2]) {
-                                return Some(make_snap(dev, "bloody", Some("mouse"), Some(f[2]), f[3] == 1 && f[2] < 100, false));
+                                return Some(make_snap(
+                                    dev,
+                                    "bloody",
+                                    Some("mouse"),
+                                    Some(f[2]),
+                                    f[3] == 1 && f[2] < 100,
+                                    false,
+                                ));
                             }
                         }
                     }
@@ -514,7 +642,10 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
 
     // 4.8.3 BenQ ZOWIE DW 4K (0x04A5: 0x800A / 0x800D, 0xFF03 + 0xFF04 电压曲线)
     if dev.vendor_id == 0x04a5 && matches!(dev.product_id, 0x800a | 0x800d) {
-        if let (Some(cmd_ch), Some(rep_ch)) = (find_channel(dev, 0xff03, None), find_channel(dev, 0xff04, None)) {
+        if let (Some(cmd_ch), Some(rep_ch)) = (
+            find_channel(dev, 0xff03, None),
+            find_channel(dev, 0xff04, None),
+        ) {
             if let (Ok(out_h), Ok(in_h)) = (HidHandle::open(cmd_ch), HidHandle::open(rep_ch)) {
                 in_h.drain_input();
                 let mut req = [0u8; 16];
@@ -523,18 +654,37 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
                 req[2] = 0x15;
                 if out_h.write_report(&req, 200).is_ok() {
                     const ZOWIE_CURVE: &[(u16, u8)] = &[
-                        (4200, 100), (4000, 75), (3890, 50), (3760, 25), (3680, 10), (3500, 0),
+                        (4200, 100),
+                        (4000, 75),
+                        (3890, 50),
+                        (3760, 25),
+                        (3680, 10),
+                        (3500, 0),
                     ];
                     for _ in 0..8 {
                         if let Ok(Some(f)) = in_h.read_timeout(120) {
                             if f.len() >= 5 && f[0] == 0x09 && f[1] != 0xe6 && f[4] == 0xc8 {
                                 let mv = ((f[1] as u16) * 256 + (f[2] as u16)) * 10;
                                 if mv == 0 {
-                                    return Some(make_snap(dev, "zowie", Some("mouse"), None, false, true));
+                                    return Some(make_snap(
+                                        dev,
+                                        "zowie",
+                                        Some("mouse"),
+                                        None,
+                                        false,
+                                        true,
+                                    ));
                                 }
                                 let pct = crate::types::percent_from_voltage(mv, ZOWIE_CURVE);
                                 let chg = dev.product_id == 0x800d || mv >= 4250;
-                                return Some(make_snap(dev, "zowie", Some("mouse"), Some(pct), chg, false));
+                                return Some(make_snap(
+                                    dev,
+                                    "zowie",
+                                    Some("mouse"),
+                                    Some(pct),
+                                    chg,
+                                    false,
+                                ));
                             }
                         }
                     }
@@ -545,19 +695,33 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
 
     // 4.8.4 Sony INZONE Buds / H5 / H9 II (0x054C: 0x0EC2 / 0x0EBF / 0x0FA8, 0xFF04)
     if dev.vendor_id == 0x054c && matches!(dev.product_id, 0x0ec2 | 0x0ebf | 0x0fa8) {
-        if let Some(ch) = find_channel(dev, 0xff04, Some(0x0001)).or_else(|| find_channel(dev, 0xff04, Some(0x0002))) {
+        if let Some(ch) = find_channel(dev, 0xff04, Some(0x0001))
+            .or_else(|| find_channel(dev, 0xff04, Some(0x0002)))
+        {
             if let Ok(h) = HidHandle::open(ch) {
                 let mut req = [0u8; 64];
-                let head = [0x02u8, 0x0c, 0x01, 0x00, 0xfc, 0x08, 0x96, 0xc3, 0x41, 0x04, 0x01, 0x01, 0x40];
+                let head = [
+                    0x02u8, 0x0c, 0x01, 0x00, 0xfc, 0x08, 0x96, 0xc3, 0x41, 0x04, 0x01, 0x01, 0x40,
+                ];
                 req[..head.len()].copy_from_slice(&head);
                 let csum: u8 = head[6..].iter().fold(0u8, |a, &b| a.wrapping_add(b));
                 req[head.len()] = csum;
                 if let Ok(res) = h.exchange(&req, 600, |f| {
-                    if f.len() >= 16 && f[0] == 0x02 && f[9] == 0x04 && f[10] == 0x10 && f[11] == 0x01 && f[12] == 0x40 {
+                    if f.len() >= 16
+                        && f[0] == 0x02
+                        && f[9] == 0x04
+                        && f[10] == 0x10
+                        && f[11] == 0x01
+                        && f[12] == 0x40
+                    {
                         if dev.product_id == 0x0ec2 && f.len() >= 20 {
                             let mut vals = Vec::new();
-                            if f[14] <= 100 { vals.push(f[14]); }
-                            if f[16] <= 100 { vals.push(f[16]); }
+                            if f[14] <= 100 {
+                                vals.push(f[14]);
+                            }
+                            if f[16] <= 100 {
+                                vals.push(f[16]);
+                            }
                             if let Some(&min_v) = vals.iter().min() {
                                 return Ok(Some((Some(min_v), false, false)));
                             }
@@ -569,20 +733,14 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
                     }
                     Ok(None)
                 }) {
-                    return Some(make_snap(dev, "inzone", Some("headset"), res.0, res.1, res.2));
-                }
-            }
-        }
-    }
-
-    // 4.9 标准 USB HID Battery System / Power Device 页 (Usage Page 0x84 / 0x85)
-    if let Some(ch) = find_channel(dev, 0x84, None).or_else(|| find_channel(dev, 0x85, None)) {
-        if let Ok(h) = HidHandle::open(ch) {
-            if let Ok(feat) = h.get_feature_report(0x00, 16) {
-                if let Some(&val) = feat.get(1) {
-                    if (1..=100).contains(&val) {
-                        return Some(make_snap(dev, "hid-power-page", None, Some(val), false, false));
-                    }
+                    return Some(make_snap(
+                        dev,
+                        "inzone",
+                        Some("headset"),
+                        res.0,
+                        res.1,
+                        res.2,
+                    ));
                 }
             }
         }
@@ -594,7 +752,11 @@ fn probe_vendor_table(dev: &LogicalHidDevice) -> Option<BatteryDeviceSnapshot> {
 /// 按驱动优先级探测一个逻辑 HID 设备（按 BatteryHub index.js 顺序防 VID 碰撞）
 pub fn probe_vendor_device(dev: &LogicalHidDevice) -> Vec<BatteryDeviceSnapshot> {
     if dev.vendor_id == super::hidpp::LOGITECH_VID && super::hidpp::matches(dev) {
-        return super::hidpp::probe_logitech(dev);
+        let devices = super::hidpp::probe_logitech(dev);
+        if !devices.is_empty() {
+            return devices;
+        }
+        return super::usb::probe(dev).into_iter().collect();
     }
     if dev.vendor_id == RAZER_VID {
         if let Some(s) = probe_razer(dev) {
@@ -612,5 +774,5 @@ pub fn probe_vendor_device(dev: &LogicalHidDevice) -> Vec<BatteryDeviceSnapshot>
     if let Some(s) = probe_vendor_table(dev) {
         return vec![s];
     }
-    Vec::new()
+    super::usb::probe(dev).into_iter().collect()
 }

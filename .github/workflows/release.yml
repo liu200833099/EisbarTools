@@ -47,15 +47,6 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=6144
         run: npm run build
 
-      - name: Build Rust battery_core.dll
-        shell: pwsh
-        run: |
-          Push-Location src\omni\rust_battery_core
-          cargo build --release --target x86_64-pc-windows-msvc
-          Pop-Location
-          New-Item -ItemType Directory -Path resources\bin -Force | Out-Null
-          Copy-Item -LiteralPath src\omni\rust_battery_core\target\x86_64-pc-windows-msvc\release\battery_core.dll -Destination resources\bin\battery_core.dll -Force
-
       - name: Build native EisbarTools binaries and portable package
         shell: pwsh
         run: |

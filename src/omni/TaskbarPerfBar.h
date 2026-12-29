@@ -12,7 +12,8 @@ struct TaskbarBatteryPill {
     std::string id;
     std::string name;
     std::string device_type; // mouse / keyboard / headset / controller / laptop / battery
-    int capacity = -1;       // 0~100
+    int capacity = -1;       // 0~100，-1 表示在线但未上报
+    bool estimated = false;
     bool charging = false;
 };
 
@@ -25,7 +26,7 @@ class TaskbarPerfBar {
 public:
     struct Config {
         bool show_perf = false;          // 是否在桌面卡片中显示内存/CPU 性能区
-        bool show_battery_pills = false; // 是否在桌面卡片中显示无线外设电量区
+        bool show_battery_pills = false; // 是否在桌面卡片中显示外设电量区
         bool locked = false;
         /// 吸附模式："topRight"（目标显示器右上角，默认）| "custom"（手动拖动位置）
         std::string dock_mode = "topRight";
@@ -76,7 +77,8 @@ private:
     bool shouldBeVisible() const;
     void repositionAndRender(bool forceRepaint = false);
     bool queryLightMode() const;
-    SIZE computeDesiredSize(float scale) const;
+    size_t visibleBatteryCount(int availableHeightPx) const;
+    SIZE computeDesiredSize(int availableHeightPx) const;
     void renderLayered();
     void updateTooltipText();
     void showContextMenu(POINT screenPt);

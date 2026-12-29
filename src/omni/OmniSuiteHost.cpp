@@ -716,7 +716,8 @@ void OmniSuiteHost::loadConfigsAndApply() {
 // ── BatteryHub 子系统 ────────────────────────────────────────────────────────
 
 void OmniSuiteHost::loadBatteryCoreDll() {
-    if (m_batteryDll) return;
+    std::lock_guard<std::mutex> lk(m_batteryMutex);
+    if (m_batteryDll || m_shuttingDown.load()) return;
     auto exeDir = WinUtils::getExeDirectory();
     std::filesystem::path candidates[] = {
         exeDir / L"battery_core.dll",
@@ -737,6 +738,8 @@ void OmniSuiteHost::loadBatteryCoreDll() {
 }
 
 void OmniSuiteHost::unloadBatteryCoreDll() {
+    std::lock_guard<std::mutex> scan(m_batteryScanMutex);
+    std::lock_guard<std::mutex> lk(m_batteryMutex);
     m_fnScan = nullptr;
     m_fnInspect = nullptr;
     if (m_batteryDll) {
@@ -786,7 +789,10 @@ void OmniSuiteHost::stopBatteryWorker() {
 }
 
 json OmniSuiteHost::runBatteryScanOnce() {
-    if (!m_fnScan) loadBatteryCoreDll();
+    // 串行执行手动与定时查询，避免两次扫描抢读同一接收器的回复。
+    // 缓存读取使用单独的 m_batteryMutex，不等待设备 I/O。
+    std::lock_guard<std::mutex> scan(m_batteryScanMutex);
+    loadBatteryCoreDll();
     if (!m_fnScan) return json::array();
 
     auto& cfg = ConfigManager::instance();
@@ -800,6 +806,13 @@ json OmniSuiteHost::runBatteryScanOnce() {
 
     json parsed = json::parse(buf, nullptr, false);
     if (!parsed.is_array()) return json::array();
+    // 兼容旧版电量引擎，缓存、托盘、桌面和通知共用同一份有效读数。
+    auto& devices = parsed.get_ref<json::array_t&>();
+    devices.erase(std::remove_if(devices.begin(), devices.end(), [](const json& item) {
+        if (!item.is_object() || item.value("driverId", "") == "onmicro-b5") return true;
+        const auto level = item.find("capacity");
+        return level == item.end() || !level->is_number_integer() || *level < 0 || *level > 100;
+    }), devices.end());
 
     {
         std::lock_guard<std::mutex> lk(m_batteryMutex);
@@ -818,14 +831,14 @@ json OmniSuiteHost::runBatteryScanOnce() {
         b.device_id = item.value("id", "");
         b.name = item.value("name", "");
         b.device_type = item.value("deviceType", "battery");
-        b.capacity = item.contains("capacity") && item["capacity"].is_number_integer()
-                         ? item["capacity"].get<int>()
-                         : -1;
+        b.capacity = item.at("capacity").get<int>();
+        b.estimated = item.value("estimated", false);
         b.charging = item.value("charging", false);
         b.offline = item.value("offline", false);
         badges.push_back(b);
 
-        if (notifyLow && !b.offline && !b.charging && b.capacity >= 0 && b.capacity <= lowThreshold) {
+        if (notifyLow && !b.estimated && !b.offline && !b.charging &&
+            b.capacity >= 0 && b.capacity <= lowThreshold) {
             auto it = m_lowBatteryNotifiedAt.find(b.device_id);
             if (it == m_lowBatteryNotifiedAt.end() || (nowSec - it->second) >= 1800) {
                 m_lowBatteryNotifiedAt[b.device_id] = nowSec;
@@ -840,12 +853,13 @@ json OmniSuiteHost::runBatteryScanOnce() {
 
     std::vector<::omnitool::perf::TaskbarBatteryPill> desktopPills;
     for (const auto& b : badges) {
-        if (!b.offline && b.capacity >= 0) {
+        if (!b.offline) {
             ::omnitool::perf::TaskbarBatteryPill pill;
             pill.id = b.device_id;
             pill.name = b.name;
             pill.device_type = b.device_type;
             pill.capacity = b.capacity;
+            pill.estimated = b.estimated;
             pill.charging = b.charging;
             desktopPills.push_back(std::move(pill));
         }
@@ -864,7 +878,8 @@ json OmniSuiteHost::runBatteryScanOnce() {
 }
 
 json OmniSuiteHost::runHidInspectOnce() {
-    if (!m_fnInspect) loadBatteryCoreDll();
+    std::lock_guard<std::mutex> scan(m_batteryScanMutex);
+    loadBatteryCoreDll();
     if (!m_fnInspect) return json::array();
     std::string buf(512 * 1024, '\0');
     int len = m_fnInspect(buf.data(), buf.size());
@@ -1358,13 +1373,15 @@ void OmniSuiteHost::registerRpcHandlers() {
     bridge.registerHostHandler("omni.battery.getState", [this](const json&) {
         auto& cfg = ConfigManager::instance();
         json devs = json::array();
+        bool dllReady;
         {
             std::lock_guard<std::mutex> lk(m_batteryMutex);
             devs = m_lastBatteries;
+            dllReady = m_fnScan != nullptr;
         }
         return json{
             {"enabled", m_batteryEnabled.load()},
-            {"dllReady", m_fnScan != nullptr},
+            {"dllReady", dllReady},
             {"trayMode", cfg.get<std::string>("/omni/batteryHub/trayMode", "perDevice")},
             {"showTrayIcons", cfg.get<bool>("/omni/batteryHub/showTrayIcons", false)},
             {"showDesktopWidget", cfg.get<bool>("/omni/batteryHub/showDesktopWidget", true)},

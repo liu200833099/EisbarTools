@@ -11,7 +11,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Locate_DevNodeW, CM_GETIDLIST_FILTER_CLASS, CM_GETIDLIST_FILTER_PRESENT,
     CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
 };
-use windows::Win32::Devices::Properties::{DEVPROPTYPE, DEVPROPKEY};
+use windows::Win32::Devices::Properties::{DEVPROPKEY, DEVPROPTYPE};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::Input::XboxController::{
     XInputGetBatteryInformation, BATTERY_DEVTYPE_GAMEPAD, BATTERY_LEVEL_EMPTY, BATTERY_LEVEL_FULL,
@@ -24,7 +24,7 @@ const SYSTEM_CLASS: &str = "{4d36e97d-e325-11ce-bfc1-08002be10318}";
 const KEYBOARD_CLASS: &str = "{4d36e96b-e325-11ce-bfc1-08002be10318}";
 const MOUSE_CLASS: &str = "{4d36e96f-e325-11ce-bfc1-08002be10318}";
 
-const DEVPKEY_BT_BATTERY: DEVPROPKEY = DEVPROPKEY {
+const DEVPKEY_BATTERY: DEVPROPKEY = DEVPROPKEY {
     fmtid: GUID::from_u128(0x104EA319_6EE2_4701_BD47_8DDBF425BBE5),
     pid: 2,
 };
@@ -71,7 +71,7 @@ fn list_device_ids(class_guid: &str) -> Vec<String> {
     result
 }
 
-fn read_devnode_prop(devinst: u32, key: &DEVPROPKEY) -> Option<Vec<u8>> {
+pub(crate) fn read_devnode_prop(devinst: u32, key: &DEVPROPKEY) -> Option<Vec<u8>> {
     let mut prop_type = DEVPROPTYPE(0);
     let mut size = 512u32;
     let mut buf = vec![0u8; size as usize];
@@ -92,7 +92,14 @@ fn read_devnode_prop(devinst: u32, key: &DEVPROPKEY) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn prop_to_string(raw: &[u8]) -> String {
+pub(crate) fn device_battery(devinst: u32) -> Option<u8> {
+    match read_devnode_prop(devinst, &DEVPKEY_BATTERY)?.as_slice() {
+        &[level @ 0..=100] => Some(level),
+        _ => None,
+    }
+}
+
+pub(crate) fn prop_to_string(raw: &[u8]) -> String {
     let u16s: Vec<u16> = raw
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -125,7 +132,8 @@ pub fn scan_laptop_battery() -> Option<BatteryDeviceSnapshot> {
     if (sps.BatteryFlag & 128) != 0 || sps.BatteryLifePercent > 100 {
         return None;
     }
-    let charging = (sps.ACLineStatus == 1) && (sps.BatteryLifePercent < 100 || (sps.BatteryFlag & 8) != 0);
+    let charging =
+        (sps.ACLineStatus == 1) && (sps.BatteryLifePercent < 100 || (sps.BatteryFlag & 8) != 0);
     Some(BatteryDeviceSnapshot {
         id: "sys:laptop-battery".into(),
         name: "本机电池".into(),
@@ -153,7 +161,10 @@ pub fn scan_windows_bluetooth_batteries() -> (Vec<BatteryDeviceSnapshot>, HashSe
         for id in list_device_ids(cls) {
             let wid = to_wide_null(&id);
             let mut node = 0u32;
-            if unsafe { CM_Locate_DevNodeW(&mut node, PCWSTR(wid.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) } != CR_SUCCESS {
+            if unsafe {
+                CM_Locate_DevNodeW(&mut node, PCWSTR(wid.as_ptr()), CM_LOCATE_DEVNODE_NORMAL)
+            } != CR_SUCCESS
+            {
                 continue;
             }
             if let Some(c) = read_devnode_prop(node, &DEVPKEY_CONTAINER_ID) {
@@ -171,12 +182,18 @@ pub fn scan_windows_bluetooth_batteries() -> (Vec<BatteryDeviceSnapshot>, HashSe
     for cls in [BLUETOOTH_CLASS, SYSTEM_CLASS] {
         for id in list_device_ids(cls) {
             let upper = id.to_uppercase();
-            if !upper.starts_with("BTHENUM\\") && !upper.starts_with("BTHLE\\") && !upper.starts_with("BTHLEDEVICE\\") {
+            if !upper.starts_with("BTHENUM\\")
+                && !upper.starts_with("BTHLE\\")
+                && !upper.starts_with("BTHLEDEVICE\\")
+            {
                 continue;
             }
             let wid = to_wide_null(&id);
             let mut node = 0u32;
-            if unsafe { CM_Locate_DevNodeW(&mut node, PCWSTR(wid.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) } != CR_SUCCESS {
+            if unsafe {
+                CM_Locate_DevNodeW(&mut node, PCWSTR(wid.as_ptr()), CM_LOCATE_DEVNODE_NORMAL)
+            } != CR_SUCCESS
+            {
                 continue;
             }
             let container = match read_devnode_prop(node, &DEVPKEY_CONTAINER_ID) {
@@ -188,9 +205,7 @@ pub fn scan_windows_bluetooth_batteries() -> (Vec<BatteryDeviceSnapshot>, HashSe
                 _ => continue,
             };
 
-            let battery = read_devnode_prop(node, &DEVPKEY_BT_BATTERY)
-                .and_then(|b| b.first().copied())
-                .filter(|&v| v <= 100);
+            let battery = device_battery(node);
             let connected = read_devnode_prop(node, &DEVPKEY_BT_CONNECTED)
                 .and_then(|b| b.first().copied())
                 .map(|v| v != 0)
@@ -200,9 +215,9 @@ pub fn scan_windows_bluetooth_batteries() -> (Vec<BatteryDeviceSnapshot>, HashSe
                 .unwrap_or_default();
             let mac = extract_bt_mac(&id).unwrap_or_default();
 
-            let entry = by_container.entry(container).or_insert_with(|| {
-                (String::new(), None, false, String::new())
-            });
+            let entry = by_container
+                .entry(container)
+                .or_insert_with(|| (String::new(), None, false, String::new()));
             // 优先保留更干净的设备主名（过滤掉 Avrcp / Hands-Free AG Audio 等服务后缀）
             if !name.is_empty()
                 && !name.contains("Avrcp")
@@ -250,7 +265,10 @@ pub fn scan_windows_bluetooth_batteries() -> (Vec<BatteryDeviceSnapshot>, HashSe
         let id = if !mac.is_empty() {
             format!("bt:{}", mac)
         } else {
-            format!("bt:{:02x}{:02x}{:02x}{:02x}", container[0], container[1], container[2], container[3])
+            format!(
+                "bt:{:02x}{:02x}{:02x}{:02x}",
+                container[0], container[1], container[2], container[3]
+            )
         };
         results.push(BatteryDeviceSnapshot {
             id,
@@ -281,17 +299,17 @@ pub fn scan_xinput_controllers() -> Vec<BatteryDeviceSnapshot> {
         if rc != 0 || info.BatteryType == BATTERY_TYPE_DISCONNECTED {
             continue;
         }
-        let (cap, charging) = if info.BatteryType == BATTERY_TYPE_WIRED {
-            (100u8, true)
+        let capacity = if info.BatteryType == BATTERY_TYPE_WIRED {
+            // 有线表示供电方式，无法据此推断满电或充电状态。
+            None
         } else {
-            let c = match info.BatteryLevel {
-                BATTERY_LEVEL_FULL => 100,
-                BATTERY_LEVEL_MEDIUM => 66,
-                BATTERY_LEVEL_LOW => 33,
-                BATTERY_LEVEL_EMPTY => 5,
-                _ => 50,
-            };
-            (c, false)
+            match info.BatteryLevel {
+                BATTERY_LEVEL_FULL => Some(100),
+                BATTERY_LEVEL_MEDIUM => Some(66),
+                BATTERY_LEVEL_LOW => Some(33),
+                BATTERY_LEVEL_EMPTY => Some(5),
+                _ => None,
+            }
         };
         out.push(BatteryDeviceSnapshot {
             id: format!("xinput:{}", user),
@@ -299,8 +317,8 @@ pub fn scan_xinput_controllers() -> Vec<BatteryDeviceSnapshot> {
             transport: "xinput".into(),
             driver_id: "xinput".into(),
             device_type: "controller".into(),
-            capacity: Some(cap),
-            charging,
+            capacity,
+            charging: false,
             offline: false,
             voltage_mv: None,
             vendor_id: None,

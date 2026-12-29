@@ -74,7 +74,8 @@
 }
 
 .omni-bat-pct {
-  min-width: 36px;
+  min-width: 4.6em;
+  white-space: nowrap;
   text-align: right;
   font-size: 12.5px;
   font-weight: 600;
@@ -87,8 +88,7 @@
 .omni-bat-row[data-tone="bad"] .omni-bat-fill { background: #ff6b66; }
 .omni-bat-row[data-tone="bad"] .omni-bat-pct { color: #ff6b66; }
 .omni-bat-row.off .omni-bat-name,
-.omni-bat-row.off .omni-bat-pct { color: var(--text-muted); font-weight: 500; }
-.omni-bat-row.off .omni-bat-fill { background: var(--text-muted); opacity: 0.4; }
+.omni-bat-row[data-tone="unknown"] .omni-bat-pct { color: var(--text-muted); font-weight: 500; }
 
 .omni-flyout-perf-strip {
   display: flex;

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 单个 HID 集合通道信息
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HidChannel {
     pub path: String,
     pub vendor_id: u16,
@@ -17,6 +17,11 @@ pub struct HidChannel {
     pub product_name: String,
     pub manufacturer: String,
     pub serial_number: String,
+    /// 实体 USB 父节点，所有复合接口共享。虚拟、I²C 和蓝牙 HID 无此项。
+    #[serde(skip)]
+    pub usb_instance: Option<String>,
+    #[serde(skip)]
+    pub usb_capacity: Option<u8>,
 }
 
 /// 同一物理 USB/HID 设备（聚合其所有集合通道）
