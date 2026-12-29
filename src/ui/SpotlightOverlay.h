@@ -104,6 +104,10 @@ public:
     void wakeRenderThread();
     void hideNow();
     void refreshFullscreenBypassState(HWND fg = nullptr);
+    // Reuse the last overlay decision without probing the foreground window twice.
+    bool cachedFullscreenBypass() const noexcept {
+        return m_fullscreenOverlayBypass.load(std::memory_order_acquire);
+    }
 
     D2D1_COLOR_F parseColor(const std::string& hexStr, float alpha) const;
     static D2D1_COLOR_F hslToRgb(float h, float s, float l, float alpha);

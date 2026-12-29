@@ -587,6 +587,11 @@ target_link_libraries(Plugin_DialogEnhancer PRIVATE Tools3000Core
 set_target_properties(Plugin_DialogEnhancer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/plugins")
 
 # ── 4. Tools3000 Host (可执行文件) ─────────────────────────────────────────────
+set(INPUT_FEEDBACK_SOURCES
+    src/omni/DesktopPet.cpp
+    src/omni/InputFeedback.cpp
+    src/omni/InputSounds.cpp
+)
 set(HOST_OTHER_SOURCES
     src/main.cpp
     src/ui/SlintClipboardWindow.cpp
@@ -606,6 +611,7 @@ set(HOST_OTHER_SOURCES
     src/omni/QuickHideEngine.cpp
     src/omni/ScreenMagnifierEngine.cpp
     src/omni/MultiSlotTray.cpp
+    ${INPUT_FEEDBACK_SOURCES}
     src/omni/OmniSuiteHost.cpp
     src/Tools3000.rc
     src/Tools3000.manifest
@@ -632,7 +638,7 @@ set_target_properties(Tools3000 PROPERTIES OUTPUT_NAME "EisbarTools")
 tools3000_add_version_resource(Tools3000 "EisbarTools All-in-One Productivity Suite" "EisbarTools.exe" VFT_APP)
 target_include_directories(Tools3000 PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(Tools3000 PRIVATE "${RUST_CLIPBOARD_LIB}" "${RUST_KBD_REMAP_LIB}" Tools3000Core
-    shlwapi shell32 user32 gdi32 gdiplus ole32 oleaut32 advapi32 comctl32 comdlg32 shcore d2d1 dwrite wtsapi32 dwmapi windowscodecs version iphlpapi ws2_32 wlanapi magnification ${TOOLS3000_RUST_STD_WIN_LIBS}
+    shlwapi shell32 user32 gdi32 gdiplus ole32 oleaut32 advapi32 comctl32 comdlg32 shcore d2d1 dwrite wtsapi32 dwmapi windowscodecs version iphlpapi ws2_32 wlanapi magnification winmm ${TOOLS3000_RUST_STD_WIN_LIBS}
 )
 
 # A runnable host build must contain the same validated plugin bundle that the
@@ -872,6 +878,7 @@ if(BUILD_TESTING)
         SOURCES
             tests/unit/test_core_suite.cpp
             tests/unit/test_industry_preview_suite.cpp
+            ${INPUT_FEEDBACK_SOURCES}
         OBJECT_LIBS ui_objects gesture_objects service_objects dialog_objects
         CMAKE_DEPS tools3000_content_rs_target tools3000_clipboard_rs_target tools3000_kbd_remap_rs_target
         LINK_LIBS

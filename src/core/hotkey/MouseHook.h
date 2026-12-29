@@ -66,6 +66,9 @@ public:
     /// 仅供单元测试覆盖虚拟化环境探测结果（传入 -1 恢复真实系统探测）
     void setVirtualMachineOverrideForTesting(int overrideState) noexcept;
 
+    // Non-consuming host feedback is independent of gesture pause. No coordinates or button data.
+    using FeedbackCallback = void (*)(WPARAM message) noexcept;
+    void setFeedbackCallback(FeedbackCallback cb);
     void setMouseActivityCallback(std::function<void(int button, long x, long y)> cb);
     void setRawMoveCallback(MouseRawMoveCallback cb);
     void setPreInterceptor(MouseHookRawCallback interceptor);
@@ -113,6 +116,7 @@ private:
     std::unique_ptr<MouseHookRawCallback> m_interceptorHolder;
     std::vector<std::unique_ptr<MouseHookRawCallback>> m_retiredInterceptors;
 
+    std::atomic<FeedbackCallback> m_feedbackCallback{nullptr};
     std::atomic<bool> m_hasActivityCallback{false};
     std::atomic<std::function<void(int, long, long)>*> m_activityCallback{nullptr};
     std::unique_ptr<std::function<void(int, long, long)>> m_activityCallbackHolder;
