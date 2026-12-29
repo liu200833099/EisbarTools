@@ -4,14 +4,15 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <map>
-#include <set>
 #include <sstream>
-#include <unordered_map>
 
 namespace omnitool::system_auto {
 
 namespace {
+
+bool sameAdapter(LUID a, LUID b) {
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
 
 template <typename T>
 void writePod(std::ofstream& f, const T& v) {
@@ -192,51 +193,52 @@ DisplaySnapshot DisplayCcdEngine::remapToCurrent(
     const DisplaySnapshot& allCurrent,
     std::vector<uint32_t>& missingTargets) {
     missingTargets.clear();
-    std::unordered_map<uint32_t, LUID> targetMap;
-    std::unordered_map<uint32_t, LUID> sourceMap;
-    std::map<std::pair<uint32_t, int32_t>, int> adapterFreq;
-
-    for (const auto& p : allCurrent.paths) {
-        targetMap[p.targetInfo.id] = p.targetInfo.adapterId;
-        sourceMap[p.sourceInfo.id] = p.sourceInfo.adapterId;
-        if (p.targetInfo.adapterId.LowPart != 0 || p.targetInfo.adapterId.HighPart != 0) {
-            adapterFreq[{p.targetInfo.adapterId.LowPart, p.targetInfo.adapterId.HighPart}]++;
-        }
-    }
-
-    bool hasSole = (adapterFreq.size() == 1);
-    LUID sole = {};
-    if (hasSole) {
-        sole.LowPart = adapterFreq.begin()->first.first;
-        sole.HighPart = adapterFreq.begin()->first.second;
-    }
-
     DisplaySnapshot remapped = saved;
-    for (auto& p : remapped.paths) {
-        auto itT = targetMap.find(p.targetInfo.id);
-        if (itT != targetMap.end()) {
-            p.targetInfo.adapterId = itT->second;
-            auto itS = sourceMap.find(p.sourceInfo.id);
-            p.sourceInfo.adapterId = (itS != sourceMap.end()) ? itS->second : itT->second;
-        } else if (hasSole) {
-            p.targetInfo.adapterId = sole;
-            p.sourceInfo.adapterId = sole;
-        } else {
-            missingTargets.push_back(p.targetInfo.id);
+    std::vector<bool> bound(saved.modes.size());
+    for (auto& path : remapped.paths) {
+        // Source and target IDs are local to an adapter. Never combine two
+        // independently selected endpoints, even when their IDs look unique.
+        const DISPLAYCONFIG_PATH_INFO* selected = nullptr;
+        bool ambiguous = false;
+        for (const auto& candidate : allCurrent.paths) {
+            if (!candidate.targetInfo.targetAvailable ||
+                candidate.targetInfo.id != path.targetInfo.id ||
+                candidate.sourceInfo.id != path.sourceInfo.id) continue;
+            if (sameAdapter(candidate.targetInfo.adapterId, path.targetInfo.adapterId) &&
+                sameAdapter(candidate.sourceInfo.adapterId, path.sourceInfo.adapterId)) {
+                selected = &candidate;
+                ambiguous = false;
+                break;
+            }
+            if (selected && (!sameAdapter(selected->targetInfo.adapterId, candidate.targetInfo.adapterId) ||
+                             !sameAdapter(selected->sourceInfo.adapterId, candidate.sourceInfo.adapterId))) {
+                ambiguous = true;
+            }
+            selected = &candidate;
         }
-    }
-
-    for (auto& m : remapped.modes) {
-        if (m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
-            auto it = targetMap.find(m.id);
-            if (it != targetMap.end()) m.adapterId = it->second;
-            else if (hasSole) m.adapterId = sole;
-        } else if (m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
-            auto it = sourceMap.find(m.id);
-            if (it != sourceMap.end()) m.adapterId = it->second;
-            else if (hasSole) m.adapterId = sole;
-        } else if (hasSole) {
-            m.adapterId = sole;
+        if (!selected || ambiguous) {
+            missingTargets.push_back(path.targetInfo.id);
+            continue;
+        }
+        auto bindMode = [&](auto& endpoint, const auto& current, DISPLAYCONFIG_MODE_INFO_TYPE kind) {
+            const auto index = endpoint.modeInfoIdx;
+            if (index != DISPLAYCONFIG_PATH_MODE_IDX_INVALID) {
+                if (index >= saved.modes.size()) return false;
+                const auto& original = saved.modes[index];
+                auto& mapped = remapped.modes[index];
+                if (original.infoType != kind || original.id != endpoint.id ||
+                    !sameAdapter(original.adapterId, endpoint.adapterId)) return false;
+                // Cloned outputs may share one source mode.
+                if (bound[index] && !sameAdapter(mapped.adapterId, current.adapterId)) return false;
+                mapped.adapterId = current.adapterId;
+                bound[index] = true;
+            }
+            endpoint.adapterId = current.adapterId;
+            return true;
+        };
+        if (!bindMode(path.sourceInfo, selected->sourceInfo, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) ||
+            !bindMode(path.targetInfo, selected->targetInfo, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)) {
+            missingTargets.push_back(path.targetInfo.id);
         }
     }
     return remapped;
@@ -288,12 +290,12 @@ bool DisplayCcdEngine::applySnapshot(const std::wstring& filePath, std::string& 
     DisplaySnapshot remapped = remapToCurrent(saved, allCurrent, missing);
     if (!missing.empty()) {
         std::ostringstream oss;
-        oss << "找不到快照所需的显示器输出口 targetId: ";
+        oss << "无法唯一匹配显示路径或模式，输出口 targetId: ";
         for (size_t i = 0; i < missing.size(); ++i) {
             if (i > 0) oss << ", ";
             oss << missing[i];
         }
-        oss << "，请重新保存快照";
+        oss << "，请检查显示器连接或重新保存快照";
         error = oss.str();
         return false;
     }
@@ -306,10 +308,36 @@ bool DisplayCcdEngine::matchesCurrent(const std::wstring& filePath) {
     if (!loadSnapshot(filePath, saved, err) || !queryCurrent(current, err)) {
         return false;
     }
-    std::set<uint32_t> savedTargets, curTargets;
-    for (const auto& p : saved.paths) savedTargets.insert(p.targetInfo.id);
-    for (const auto& p : current.paths) curTargets.insert(p.targetInfo.id);
-    return !savedTargets.empty() && savedTargets == curTargets;
+    DisplaySnapshot all;
+    if (!queryAllPaths(all, err)) return false;
+    std::vector<uint32_t> missing;
+    const auto mapped = remapToCurrent(saved, all, missing);
+    return missing.empty() && sameLayout(mapped, current);
+}
+
+bool DisplayCcdEngine::sameLayout(const DisplaySnapshot& expected, const DisplaySnapshot& current) {
+    if (expected.paths.empty() || expected.paths.size() != current.paths.size()) return false;
+    for (const auto& path : expected.paths) {
+        const auto& a = path.targetInfo;
+        const auto it = std::find_if(current.paths.begin(), current.paths.end(), [&](const auto& live) {
+            return sameAdapter(a.adapterId, live.targetInfo.adapterId) && a.id == live.targetInfo.id;
+        });
+        if (it == current.paths.end()) return false;
+        const auto& b = it->targetInfo;
+        const auto i = path.sourceInfo.modeInfoIdx;
+        const auto j = it->sourceInfo.modeInfoIdx;
+        if (i >= expected.modes.size() || j >= current.modes.size() ||
+            expected.modes[i].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE ||
+            current.modes[j].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE ||
+            a.rotation != b.rotation || a.scaling != b.scaling ||
+            uint64_t(a.refreshRate.Numerator) * b.refreshRate.Denominator !=
+            uint64_t(b.refreshRate.Numerator) * a.refreshRate.Denominator) return false;
+        const auto& x = expected.modes[i].sourceMode;
+        const auto& y = current.modes[j].sourceMode;
+        if (x.width != y.width || x.height != y.height ||
+            x.position.x != y.position.x || x.position.y != y.position.y) return false;
+    }
+    return true;
 }
 
 std::string DisplayCcdEngine::describeCurrentLayout() {

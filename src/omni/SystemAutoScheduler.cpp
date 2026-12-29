@@ -8,6 +8,10 @@ namespace omnitool::system_auto {
 
 namespace {
 
+std::string ruleKey(const DisplayRule& rule) {
+    return (rule.snapshot_file.empty() ? rule.name : rule.snapshot_file) + "|" + rule.time_hhmm;
+}
+
 bool parseHhMm(const std::string& s, int& outHour, int& outMin) {
     int h = -1, m = -1;
     if (sscanf_s(s.c_str(), "%d:%d", &h, &m) != 2) return false;
@@ -85,24 +89,31 @@ bool SystemAutoScheduler::shouldRuleFire(
     return lastFiredDateKey != outDateKey;
 }
 
-void SystemAutoScheduler::checkDisplayRulesLocked() {
+void SystemAutoScheduler::displayFailed(const DisplayRule& rule) {
+    std::lock_guard<std::mutex> lk(mu_);
+    display_attempts_[ruleKey(rule)].failed(DisplayAttempts::Clock::now());
+}
+
+void SystemAutoScheduler::checkDisplayRules() {
     std::time_t tt = std::time(nullptr);
     std::tm lt = {};
     localtime_s(&lt, &tt);
 
     std::vector<DisplayRule> toFire;
-    for (const auto& rule : rules_) {
-        std::string key = rule.snapshot_file.empty() ? rule.name : rule.snapshot_file;
-        std::string lastDate = last_fired_date_.count(key) ? last_fired_date_[key] : "";
-        std::string todayKey;
-        if (shouldRuleFire(rule, lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
-                           lt.tm_wday, lt.tm_hour, lt.tm_min, lastDate, todayKey)) {
-            last_fired_date_[key] = todayKey;
-            toFire.push_back(rule);
+    DisplayTriggerCb cb;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cb = on_display_;
+        const auto now = DisplayAttempts::Clock::now();
+        for (const auto& rule : rules_) {
+            std::string todayKey;
+            if (shouldRuleFire(rule, lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                               lt.tm_wday, lt.tm_hour, lt.tm_min, "", todayKey) &&
+                display_attempts_[ruleKey(rule)].begin(todayKey, now)) {
+                toFire.push_back(rule);
+            }
         }
     }
-
-    auto cb = on_display_;
     if (cb) {
         for (const auto& r : toFire) cb(r);
     }
@@ -159,8 +170,7 @@ void SystemAutoScheduler::workerLoop() {
     while (running_.load()) {
         // 每 5 秒扫一次定时切屏规则
         if (secCounter % 5 == 0) {
-            std::lock_guard<std::mutex> lk(mu_);
-            checkDisplayRulesLocked();
+            checkDisplayRules();
         }
         auto now = std::chrono::steady_clock::now();
         if (now >= next_net_poll_) {

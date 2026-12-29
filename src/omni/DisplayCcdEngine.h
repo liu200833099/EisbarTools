@@ -32,8 +32,10 @@ public:
     static bool loadSnapshot(const std::wstring& filePath, DisplaySnapshot& out, std::string& error);
     static bool applySnapshot(const std::wstring& filePath, std::string& error);
 
-    /// 检查当前活动布局的 targetId 集合是否已与目标快照一致（用于静默跳过重复切换）
+    /// 对比输出口及其主副屏位置、分辨率、方向、缩放和刷新率
     static bool matchesCurrent(const std::wstring& filePath);
+
+    static bool sameLayout(const DisplaySnapshot& expected, const DisplaySnapshot& current);
 
     /// 返回给 UI 展示的一句话当前屏幕布局描述
     static std::string describeCurrentLayout();

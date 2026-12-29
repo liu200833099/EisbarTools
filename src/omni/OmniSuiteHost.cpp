@@ -1002,11 +1002,13 @@ void OmniSuiteHost::onDisplayRuleTriggered(const ::omnitool::system_auto::Displa
                              : ::omnitool::system_auto::ConfirmPopupPosition::ScreenCenter;
 
     auto execAction = [this, rule]() {
+        if (m_shuttingDown.load() || !m_systemAutoEnabled.load()) return;
         std::string err;
         if (applyDisplaySnapshotByName(rule.snapshot_file, err)) {
             tools3000::tray::TrayIcon::instance().showNotification(
                 L"显示器布局已切换", utf8ToWide("已切换到「" + rule.name + "」。"), NIIF_INFO, 3000);
         } else {
+            m_scheduler.displayFailed(rule);
             tools3000::tray::TrayIcon::instance().showNotification(
                 L"显示器切换失败", utf8ToWide(err), NIIF_ERROR, 4000);
         }
@@ -1016,7 +1018,10 @@ void OmniSuiteHost::onDisplayRuleTriggered(const ::omnitool::system_auto::Displa
         MainThreadDispatcher::instance().post(execAction);
         return;
     }
-    if (m_confirmInFlight.exchange(true)) return;
+    if (m_confirmInFlight.exchange(true)) {
+        m_scheduler.displayFailed(rule);
+        return;
+    }
     MainThreadDispatcher::instance().post([this, rule, secs, pos, execAction]() {
         ::omnitool::system_auto::NonActivatingConfirmDialog::showAsync(
             utf8ToWide("切换到「" + rule.name + "」"),
