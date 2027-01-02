@@ -25,7 +25,10 @@ if ([string]::IsNullOrWhiteSpace($BinDirectory)) {
     $BinDirectory = Join-Path $ProjectRoot "deploy_dist"
 }
 $BinDirectory = (Resolve-Path -LiteralPath $BinDirectory).Path
-$MainExe = Join-Path $BinDirectory "Tools3000.exe"
+$MainExe = Join-Path $BinDirectory "EisbarTools.exe"
+if (-not (Test-Path -LiteralPath $MainExe -PathType Leaf)) {
+    $MainExe = Join-Path $BinDirectory "Tools3000.exe"
+}
 if (-not (Test-Path -LiteralPath $MainExe -PathType Leaf)) {
     throw "[SMOKE] 未找到待测最终成品主程序: $MainExe"
 }

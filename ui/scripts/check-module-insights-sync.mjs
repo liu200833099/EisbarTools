@@ -4,9 +4,8 @@
  * 自动校验：
  *   1. C++ MessageBridge.cpp::isCoreBuiltinPlugin 中的全部核心内置模块均已在
  *      UpdateChecker.cpp::kBuiltinModuleSpecs 中登记；
- *   2. UpdateChecker.cpp::kBuiltinModuleSpecs 短码集合与 infra/update-worker/src/index.js::MODULE_CATALOG
- *      100% 双向一致；
- *   3. UpdateChecker.h::BuiltinModuleCatalogRev 与 Worker::CURRENT_MODULE_CATALOG_REV 严格一致。
+ *   2. 保留 Worker 的上游校验远端目录；EisbarTools 零遥测分支校验发送函数确实为空操作；
+ *   3. UpdateChecker.h 的目录修订号严格一致，存在 Worker 时也校验其修订号。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -86,26 +85,34 @@ function main() {
     wkFeatureKeys.add(m[1]);
   }
 
-  // 3. Extract catalog keys & rev from infra/update-worker/src/index.js
-  const workerSrc = readUtf8('infra/update-worker/src/index.js');
-  const catalogMatch = workerSrc.match(/export\s+const\s+MODULE_CATALOG\s*=\s*Object\.freeze\(\{([\s\S]*?)\}\);/);
-  if (!catalogMatch) {
-    console.error('[ERROR] 未找到 infra/update-worker/src/index.js::MODULE_CATALOG 定义');
-    process.exit(1);
-  }
-  const workerCodes = new Set();
-  for (const m of catalogMatch[1].matchAll(/^\s*([a-z0-9_]+)\s*:\s*\{/gm)) {
-    workerCodes.add(m[1]);
+  // The EisbarTools fork intentionally has no telemetry Worker. Keep validating
+  // the local catalogs and require the sender to remain a no-op in that branch.
+  const workerPath = path.join(REPO_ROOT, 'infra/update-worker/src/index.js');
+  const workerSrc = fs.existsSync(workerPath) ? fs.readFileSync(workerPath, 'utf8') : null;
+  const workerCodes = workerSrc === null ? null : new Set();
+  if (workerSrc !== null) {
+    const catalogMatch = workerSrc.match(/export\s+const\s+MODULE_CATALOG\s*=\s*Object\.freeze\(\{([\s\S]*?)\}\);/);
+    if (!catalogMatch) {
+      errors.push('未找到 infra/update-worker/src/index.js::MODULE_CATALOG 定义');
+    } else {
+      for (const m of catalogMatch[1].matchAll(/^\s*([a-z0-9_]+)\s*:\s*\{/gm)) workerCodes.add(m[1]);
+    }
+  } else {
+    const sender = updaterCpp.match(/void\s+UpdateChecker::sendDecoupledMonthlyInsights\s*\([^)]*\)\s*\{([^}]+)\}/);
+    const body = sender?.[1].replace(/\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, '').trim();
+    if (body !== 'return;') errors.push('无遥测 Worker 的分支必须保持 sendDecoupledMonthlyInsights 为空操作');
   }
 
-  // 4. Compare BuiltinModuleCatalogRev vs CURRENT_MODULE_CATALOG_REV
+  // 4. Compare both local revision constants and the optional Worker revision.
   const updaterH = readUtf8('src/core/update/UpdateChecker.h');
   const cppRevMatch = updaterH.match(/BuiltinModuleCatalogRev\s*=\s*(\d+)/);
-  const workerRevMatch = workerSrc.match(/CURRENT_MODULE_CATALOG_REV\s*=\s*(\d+)/);
-  if (!cppRevMatch || !workerRevMatch) {
-    errors.push('缺少 BuiltinModuleCatalogRev 或 CURRENT_MODULE_CATALOG_REV 常量定义');
-  } else if (cppRevMatch[1] !== workerRevMatch[1]) {
-    errors.push(`目录修订号不一致: C++ BuiltinModuleCatalogRev=${cppRevMatch[1]} vs Worker CURRENT_MODULE_CATALOG_REV=${workerRevMatch[1]}`);
+  const localRevs = [...updaterH.matchAll(/\b(?:kBuiltin|Builtin)ModuleCatalogRev\s*=\s*(\d+)/g)].map((m) => m[1]);
+  if (localRevs.length !== 2 || new Set(localRevs).size !== 1) errors.push('本地目录修订号缺失或不一致');
+  if (workerSrc !== null) {
+    const workerRevMatch = workerSrc.match(/CURRENT_MODULE_CATALOG_REV\s*=\s*(\d+)/);
+    if (!cppRevMatch || !workerRevMatch || cppRevMatch[1] !== workerRevMatch[1]) {
+      errors.push('C++ 与 Worker 目录修订号缺失或不一致');
+    }
   }
 
   // Check bridgeIds <-> cppIds
@@ -133,12 +140,12 @@ function main() {
   }
 
   // Check cppCodes <-> workerCodes
-  for (const code of cppCodes) {
+  for (const code of workerCodes === null ? [] : cppCodes) {
     if (!workerCodes.has(code)) {
       errors.push(`C++ 模块短码 "${code}" 尚未登记到 infra/update-worker/src/index.js::MODULE_CATALOG`);
     }
   }
-  for (const code of workerCodes) {
+  for (const code of workerCodes || []) {
     if (!cppCodes.has(code)) {
       errors.push(`Worker MODULE_CATALOG 中的短码 "${code}" 在 C++ 模块目录中不存在`);
     }
@@ -153,7 +160,7 @@ function main() {
   }
 
   console.log(
-    `[OK] 内置模块统计目录三端一致门禁通过 (共 ${cppIds.size} 个核心模块 + ${cppWmCodes.size} 个窗口管理子模块 = ${cppCodes.size} 项, catalogRev=${cppRevMatch[1]})`
+    `[OK] 内置模块目录一致门禁通过 (共 ${cppIds.size} 个核心模块 + ${cppWmCodes.size} 个窗口管理子模块 = ${cppCodes.size} 项, catalogRev=${cppRevMatch[1]}, telemetry=${workerSrc === null ? 'disabled' : 'worker'})`
   );
 }
 

@@ -12,8 +12,26 @@ import {
   computeBlockCategoryCounts,
   type ChangelogBundle,
 } from './whatsNewUtils';
+// Use a stable timeline even when a fresh release contains only one version.
+vi.mock('../generated/changelogData.json', () => {
+  const releases: ChangelogBundle['releases'] = Array.from({ length: 22 }, (_, index) => {
+    const version = '1.0.' + (22 - index);
+    return {
+      version, tag: 'v' + version, kind: 'patch',
+      publishedAt: new Date(Date.UTC(2026, 11, 22 - Math.floor(index / 2))).toISOString(),
+      zh: {
+        summary: '版本 ' + version,
+        sections: [
+          { title: '新功能', category: 'feature', items: ['支持 **窗口 (`window.exe`)**'] },
+          { title: '修复 #42', category: 'fix', items: ['修复显示异常'], attribution: { issueNumber: 42, label: '#42' } },
+        ],
+      },
+      en: null,
+    };
+  });
+  return { default: { schemaVersion: 2, totalKnownReleases: releases.length, bundledCount: releases.length, releases } };
+});
 import changelogDataRaw from '../generated/changelogData.json';
-
 const changelogData = changelogDataRaw as unknown as ChangelogBundle;
 
 const bridgeRequestMock = vi.fn();
@@ -103,52 +121,12 @@ describe('WhatsNewModal', () => {
     const latest = changelogData.releases[0];
     const oldestInBundle = changelogData.releases[changelogData.releases.length - 1];
 
-    // 从当前 50 版本滚动窗口中动态挑选同时包含 feature/fix 与 GitHub Issue 引用的目标版本，
-    // 彻底消除硬编码旧版本号随版本迭代被滚出窗口引发的 CI 假红灯。
-    const collectBlockTexts = (block: ChangelogBundle['releases'][number]['zh']): string[] => {
-      if (!block) return [];
-      const texts: string[] = [block.summary ?? ''];
-      for (const sec of block.sections ?? []) {
-        texts.push(sec.title);
-        for (const item of sec.items ?? []) {
-          texts.push(item);
-        }
-      }
-      return texts;
-    };
-    const findIssueNumInBlock = (block: ChangelogBundle['releases'][number]['zh']): string | null => {
-      for (const text of collectBlockTexts(block)) {
-        const m = /#(\d+)/.exec(text);
-        if (m) return m[1];
-      }
-      return null;
-    };
-    const findBacktickTokenInBlock = (block: ChangelogBundle['releases'][number]['zh']): string | null => {
-      for (const text of collectBlockTexts(block)) {
-        const m = /`([^`\s][^`]*?)`/.exec(text);
-        if (m) return m[1];
-      }
-      return null;
-    };
-
-    const sampleRelease =
-      changelogData.releases.find((r) => {
-        const c = computeBlockCategoryCounts(r.zh);
-        return c.feature > 0 && c.fix > 0 && findIssueNumInBlock(r.zh) !== null && findBacktickTokenInBlock(r.zh) !== null;
-      }) ??
-      changelogData.releases.find((r) => {
-        const c = computeBlockCategoryCounts(r.zh);
-        return c.feature > 0 && c.fix > 0 && findIssueNumInBlock(r.zh) !== null;
-      }) ??
-      latest;
-
+    const sampleRelease = changelogData.releases[11];
     const sampleCounts = computeBlockCategoryCounts(sampleRelease.zh);
     expect(sampleCounts.feature).toBeGreaterThan(0);
     expect(sampleCounts.fix).toBeGreaterThan(0);
     expect(sampleCounts.total).toBe(sampleCounts.feature + sampleCounts.improvement + sampleCounts.fix);
-    const sampleIssueNum = findIssueNumInBlock(sampleRelease.zh);
-    const sampleCodeToken = findBacktickTokenInBlock(sampleRelease.zh);
-    expect(sampleIssueNum).toBeTruthy();
+    const sampleIssueNum = 42;
 
     const { container } = render(
       <WhatsNewModal
@@ -162,7 +140,6 @@ describe('WhatsNewModal', () => {
     );
 
     // 等待离线懒加载分块就绪：首屏展示最新 10 个版本，按自然日分组且不暴露 HH:mm 时刻
-    // 在全量发版三轨并发满载环境下，首次动态导入 ~430KB changelog JSON 可能略超默认 1000ms，显式给足 5000ms 等待上限
     const loadMoreBtn = await screen.findByRole(
       'button',
       { name: /changelog\.loadMoreBtn/i },
@@ -193,17 +170,15 @@ describe('WhatsNewModal', () => {
       fireEvent.click(sampleHeader);
     }
 
-    if (sampleCodeToken) {
-      await waitFor(() => {
-        expect(container.textContent).not.toContain(`\`${sampleCodeToken}\``);
-        expect(container.textContent).toContain(sampleCodeToken);
-      });
-    }
+    await waitFor(() => {
+      expect(container.textContent).not.toContain('`window.exe`');
+      expect(container.textContent).toContain('window.exe');
+    });
 
     const issueChip = screen.getAllByRole('button', { name: new RegExp(`#${sampleIssueNum}\\b`, 'i') })[0];
     fireEvent.click(issueChip);
     expect(openExternalUrlMock).toHaveBeenCalledWith(
-      `https://github.com/yuan278501381/Tools3000/issues/${sampleIssueNum}`,
+      `https://github.com/liu200833099/EisbarTools/issues/${sampleIssueNum}`,
     );
 
     // 切换至「简览」模式应折叠子要点列表

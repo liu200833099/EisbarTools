@@ -109,7 +109,7 @@ describe('TrayApp Bento Control Center', () => {
       render(<TrayApp />);
     });
 
-    expect(screen.getByText('Tools3000')).toBeDefined();
+    expect(screen.getByText('EisbarTools')).toBeDefined();
     expect(screen.getByText('13/13 Active')).toBeDefined();
     expect(screen.getByRole('menuitemcheckbox', { name: /Clipboard/i })).toBeDefined();
     expect(screen.getByRole('menuitemcheckbox', { name: /Text Expander/i })).toBeDefined();

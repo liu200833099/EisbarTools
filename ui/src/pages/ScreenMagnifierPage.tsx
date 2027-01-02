@@ -2,7 +2,9 @@
  * ScreenMagnifierPage.tsx — Middle-click Windows Magnification lens settings
  * ───────────────────────────────────────────────────────────────────────────── */
 
-import { useEffect, useState, type FC } from 'react';
+import { type FC } from 'react';
+import { OmniLoadError } from '../components/OmniLoadError';
+import { useOmniState } from '../hooks/useOmniState';
 import { useTranslation } from 'react-i18next';
 import {
   Card,
@@ -13,7 +15,6 @@ import {
   SettingRow,
   Toggle,
 } from '../components/UIKit';
-import { bridgeRequest } from '../hooks/useBridge';
 
 interface MagnifierState {
   enabled: boolean;
@@ -25,19 +26,10 @@ interface MagnifierState {
 
 export const ScreenMagnifierPage: FC = () => {
   const { t } = useTranslation();
-  const [state, setState] = useState<MagnifierState | null>(null);
+  const { state, loadFailed, loadState, patch } = useOmniState<MagnifierState>('magnifier');
 
-  useEffect(() => {
-    void bridgeRequest<MagnifierState>('omni.magnifier.getState', undefined, { silent: true })
-      .then((res) => { if (res) setState(res); });
-  }, []);
-
+  if (loadFailed) return <OmniLoadError retry={loadState} />;
   if (!state) return <PageSkeleton />;
-
-  const patch = async (partial: Partial<MagnifierState>) => {
-    setState((prev) => (prev ? { ...prev, ...partial } : prev));
-    await bridgeRequest('omni.magnifier.setSettings', partial);
-  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>

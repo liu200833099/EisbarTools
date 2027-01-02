@@ -2675,8 +2675,16 @@ TEST(OverlayZeroDropArchitectureTest, LiveSpotlightFramePacingAndStaticZeroCpu) 
     spot.updateSettings(testCfg);
 
     // 1. 全屏聚光灯活跃动效（FadeIn + 持续光标移动），采集真实 P50/P95/P99、丢帧率、SetWindowPos 与表面重建次数
+    // 先完成惰性 GPU/SwapChain 首帧，再在同一真实管线上重触发动效并计时。
+    // 冷建耗时不属于 600ms 稳态帧率窗口，也不能让首帧等待吞掉整个采样期。
     spot.resetFrameMetrics();
     spot.trigger(POINT{600, 400}, /*autoFetch=*/false, /*allowCinemaZoom=*/false);
+    for (int i = 0; i < 600 && spot.getFrameMetrics().framesPresented == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_GT(spot.getFrameMetrics().framesPresented, 0u);
+    spot.trigger(POINT{600, 400}, /*autoFetch=*/false, /*allowCinemaZoom=*/false);
+    spot.resetFrameMetrics();
     for (int i = 0; i < 60; ++i) {
         spot.onMouseMove(POINT{600 + i * 3, 400 + (i % 20)});
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -2783,7 +2791,12 @@ TEST(OverlayZeroDropArchitectureTest, LiveSpotlightFramePacingAndStaticZeroCpu) 
                       << " SetWindowPos=" << metrics.setWindowPosCalls
                       << " surfaceRebuilds=" << metrics.surfaceRebuilds
                       << std::endl;
-            if (attempt == 0 || metrics.dropRatePercent < best.dropRatePercent) {
+            const bool qualifies = metrics.framesPresented >= (isSoftwareOrVirtualDisplay ? 10u : 14u) &&
+                (isSoftwareOrVirtualDisplay || metrics.dropRatePercent <= 10.0);
+            const bool bestQualifies = best.framesPresented >= (isSoftwareOrVirtualDisplay ? 10u : 14u) &&
+                (isSoftwareOrVirtualDisplay || best.dropRatePercent <= 10.0);
+            if (attempt == 0 || (qualifies && !bestQualifies) ||
+                (qualifies == bestQualifies && metrics.dropRatePercent < best.dropRatePercent)) {
                 best = metrics;
             }
             if (isSoftwareOrVirtualDisplay || (metrics.framesPresented >= 14u && metrics.dropRatePercent <= 10.0)) {
@@ -3133,7 +3146,8 @@ TEST(OverlayZeroDropArchitectureTest, SpotlightSwapChainDelayedReleaseAfterHideA
 
     // 2. 触发第一次点击水波纹，确认表面创建并呈现
     spot.onMouseDown(0, POINT{420, 420});
-    for (int i = 0; i < 80 && (!spot.isVisible() || !spot.hasPresentSurface() || spot.getFrameMetrics().framesPresented == 0); ++i) {
+    // 首次 GPU 冷建单独等待；下方 350ms 热复用及 400ms 再次点击窗口维持原门禁。
+    for (int i = 0; i < 600 && (!spot.isVisible() || !spot.hasPresentSurface() || spot.getFrameMetrics().framesPresented == 0); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     ASSERT_TRUE(spot.isVisible());

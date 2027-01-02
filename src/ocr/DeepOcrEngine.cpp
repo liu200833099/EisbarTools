@@ -4073,7 +4073,9 @@ void DeepOcrEngine::releaseLoadedModels() {
 }
 
 void DeepOcrEngine::shutdown() {
-    m_shuttingDown.store(true, std::memory_order_release);
+    // Explicit plugin shutdown runs before FreeLibrary. The destructor must
+    // not revisit other function-local singletons after their destruction.
+    if (m_shuttingDown.exchange(true, std::memory_order_acq_rel)) return;
     m_cancelRequested.store(true, std::memory_order_release);
     m_idleCv.notify_all();
     {

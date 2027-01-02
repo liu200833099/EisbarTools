@@ -625,9 +625,9 @@ TEST(AutoStartPolicyTest, ExtractsWorkingDirectoryFromTaskXml) {
         xmlWithoutDir, LR"(c:\tools3000)"));
 }
 
-TEST(AutoStartPolicyTest, UsesTools3000TaskFolderNamespace) {
-    EXPECT_EQ(tools3000::core::autostart::getTaskFolderName(), L"\\Tools3000");
-    EXPECT_NE(tools3000::core::autostart::getFullTaskPath().find(L"\\Tools3000\\Autorun for "), std::wstring::npos);
+TEST(AutoStartPolicyTest, UsesEisbarToolsTaskFolderNamespace) {
+    EXPECT_EQ(tools3000::core::autostart::getTaskFolderName(), L"\\EisbarTools");
+    EXPECT_NE(tools3000::core::autostart::getFullTaskPath().find(L"\\EisbarTools\\Autorun for "), std::wstring::npos);
 }
 
 TEST(AutoStartPolicyTest, IdentifiesDevelopmentBinariesToProtectProductionAutoStart) {
@@ -1099,12 +1099,12 @@ TEST(UpdateCheckerTest, ZeroPiiGatewayPingAndDomainExpiryResilience) {
     const std::string validGatewayJson = R"({
         "gateway": "tools3000-api",
         "tag_name": "v1.5.9",
-        "html_url": "https://github.com/yuan278501381/Tools3000/releases/tag/v1.5.9",
+        "html_url": "https://github.com/liu200833099/EisbarTools/releases/tag/v1.5.9",
         "assets": [
             {
-                "name": "Tools3000-v1.5.9-Setup.exe",
+                "name": "EisbarTools-v1.5.9-Setup.exe",
                 "size": 16800000,
-                "browser_download_url": "https://github.com/yuan278501381/Tools3000/releases/download/v1.5.9/Tools3000-v1.5.9-Setup.exe"
+                "browser_download_url": "https://github.com/liu200833099/EisbarTools/releases/download/v1.5.9/EisbarTools-v1.5.9-Setup.exe"
             }
         ]
     })";
@@ -1113,14 +1113,14 @@ TEST(UpdateCheckerTest, ZeroPiiGatewayPingAndDomainExpiryResilience) {
     // 域名到期停放 HTML 必须拒绝
     EXPECT_FALSE(UpdateChecker::isTrustedGatewayReleasePayload("<html><body>Domain for sale</body></html>"));
     // 缺少 gateway 签名必须拒绝
-    EXPECT_FALSE(UpdateChecker::isTrustedGatewayReleasePayload(R"({"tag_name":"v1.5.9","html_url":"https://github.com/yuan278501381/Tools3000/releases/tag/v1.5.9"})"));
+    EXPECT_FALSE(UpdateChecker::isTrustedGatewayReleasePayload(R"({"tag_name":"v1.5.9","html_url":"https://github.com/liu200833099/EisbarTools/releases/tag/v1.5.9"})"));
     // 抢注后篡改 html_url 到恶意域必须拒绝
     EXPECT_FALSE(UpdateChecker::isTrustedGatewayReleasePayload(R"({"gateway":"tools3000-api","tag_name":"v1.5.9","html_url":"https://evil.example/releases"})"));
     // 抢注后夹带非官方下载链接必须拒绝
     EXPECT_FALSE(UpdateChecker::isTrustedGatewayReleasePayload(R"({
         "gateway": "tools3000-api",
         "tag_name": "v9.9.9",
-        "html_url": "https://github.com/yuan278501381/Tools3000/releases/tag/v9.9.9",
+        "html_url": "https://github.com/liu200833099/EisbarTools/releases/tag/v9.9.9",
         "assets": [{"name": "Setup.exe", "browser_download_url": "https://evil.example/Setup.exe"}]
     })"));
 }
@@ -1276,8 +1276,10 @@ TEST(UpdateCheckerTest, DecoupledLowEntropyInsightsAndPreviewContracts) {
     EXPECT_TRUE(enabledPreview["slots"]["env"].value("active", false));
     EXPECT_TRUE(enabledPreview["slots"]["mod"].value("active", false));
     EXPECT_TRUE(enabledPreview["slots"]["mod"].value("waitingSteadyState", false));
-    EXPECT_NE(enabledPreview["slots"]["env"].value("url", "").find("https://api.tools3000.org/v1/env?"), std::string::npos);
-    EXPECT_NE(enabledPreview["slots"]["mod"].value("url", "").find("https://api.tools3000.org/v1/mod?"), std::string::npos);
+    // Legacy preview formatting only: the zero-telemetry production sender is
+    // separately required to remain a no-op by check-module-insights-sync.mjs.
+    EXPECT_NE(enabledPreview["slots"]["env"].value("url", "").find("https://api.github.com/v1/env?"), std::string::npos);
+    EXPECT_NE(enabledPreview["slots"]["mod"].value("url", "").find("https://api.github.com/v1/mod?"), std::string::npos);
     EXPECT_NE(enabledPreview["slots"]["mod"].value("url", "").find("&c=2"), std::string::npos);
 
     // 4.5 窗口管理 8 大子模块门控继承实证：总开关关闭时即便历史配置为 true 也绝不误报；总开关开启后精确透出全部已启子模块
@@ -1309,7 +1311,7 @@ TEST(UpdateCheckerTest, DecoupledLowEntropyInsightsAndPreviewContracts) {
     const auto optOutPreview = nlohmann::json::parse(
         UpdateChecker::instance().getPrivacyPingPreviewJsonString());
     EXPECT_FALSE(optOutPreview.value("anonymousPingEnabled", true));
-    EXPECT_EQ(optOutPreview["slots"]["latest"].value("url", ""), "https://api.tools3000.org/v1/latest");
+    EXPECT_EQ(optOutPreview["slots"]["latest"].value("url", ""), "https://api.github.com/v1/latest");
     EXPECT_TRUE(optOutPreview["slots"]["latest"].value("parameterFree", false));
     EXPECT_FALSE(optOutPreview["slots"]["env"].value("active", true));
     EXPECT_EQ(optOutPreview["slots"]["env"].value("url", ""), "");
@@ -1330,44 +1332,44 @@ TEST(UpdateCheckerTest, FallbackRedirectScoopAndAssetNamingContracts) {
     // 1. GitHub /releases/latest 302 Location 解析（绝对路径、相对路径、尾部斜杠、查询参数与锚点）
     EXPECT_EQ(
         UpdateChecker::parseReleaseTagFromRedirectLocation(
-            "https://github.com/yuan278501381/Tools3000/releases/tag/v1.5.6"),
+            "https://github.com/liu200833099/EisbarTools/releases/tag/v1.5.6"),
         "1.5.6");
     EXPECT_EQ(
         UpdateChecker::parseReleaseTagFromRedirectLocation(
-            "/yuan278501381/Tools3000/releases/tag/v1.5.6"),
+            "/liu200833099/EisbarTools/releases/tag/v1.5.6"),
         "1.5.6");
     EXPECT_EQ(
         UpdateChecker::parseReleaseTagFromRedirectLocation(
-            "  HTTPS://GITHUB.COM/yuan278501381/tools3000/releases/tag/V2.0.1/?ref=latest#notes  "),
+            "  HTTPS://GITHUB.COM/liu200833099/eisbartools/releases/tag/V2.0.1/?ref=latest#notes  "),
         "2.0.1");
     EXPECT_EQ(
         UpdateChecker::parseReleaseTagFromRedirectLocation(
-            "/yuan278501381/Tools3000/releases/tag/1.6.0/"),
+            "/liu200833099/EisbarTools/releases/tag/1.6.0/"),
         "1.6.0");
 
     // 1b. 非法跳转、跨域名/降级协议/他仓路径/非版本号 tag 均必须拒绝
     EXPECT_TRUE(UpdateChecker::parseReleaseTagFromRedirectLocation("").empty());
     EXPECT_TRUE(UpdateChecker::parseReleaseTagFromRedirectLocation(
-        "http://github.com/yuan278501381/Tools3000/releases/tag/v1.5.6").empty());
+        "http://github.com/liu200833099/EisbarTools/releases/tag/v1.5.6").empty());
     EXPECT_TRUE(UpdateChecker::parseReleaseTagFromRedirectLocation(
-        "https://evil.example.com/yuan278501381/Tools3000/releases/tag/v9.9.9").empty());
+        "https://evil.example.com/liu200833099/EisbarTools/releases/tag/v9.9.9").empty());
     EXPECT_TRUE(UpdateChecker::parseReleaseTagFromRedirectLocation(
         "https://github.com/other/Tools3000/releases/tag/v1.5.6").empty());
     EXPECT_TRUE(UpdateChecker::parseReleaseTagFromRedirectLocation(
-        "https://github.com/yuan278501381/Tools3000/releases").empty());
+        "https://github.com/liu200833099/EisbarTools/releases").empty());
     EXPECT_TRUE(UpdateChecker::parseReleaseTagFromRedirectLocation(
-        "https://github.com/yuan278501381/Tools3000/releases/tag/").empty());
+        "https://github.com/liu200833099/EisbarTools/releases/tag/").empty());
     EXPECT_TRUE(UpdateChecker::parseReleaseTagFromRedirectLocation(
-        "https://github.com/yuan278501381/Tools3000/releases/tag/nightly").empty());
+        "https://github.com/liu200833099/EisbarTools/releases/tag/nightly").empty());
     EXPECT_TRUE(UpdateChecker::parseReleaseTagFromRedirectLocation(
-        "https://github.com/yuan278501381/Tools3000/releases/tag/v1.5.6/extra").empty());
+        "https://github.com/liu200833099/EisbarTools/releases/tag/v1.5.6/extra").empty());
     EXPECT_TRUE(UpdateChecker::parseReleaseTagFromRedirectLocation(
-        "https://github.com/yuan278501381/Tools3000/releases/tag/v1.5.6-beta.1").empty());
+        "https://github.com/liu200833099/EisbarTools/releases/tag/v1.5.6-beta.1").empty());
 
     // 2. Scoop bucket/tools3000.json 顶层 version 解析（正常 JSON、带 UTF-8 BOM、带 v 前缀、损坏/异常输入）
     EXPECT_EQ(
         UpdateChecker::parseLatestVersionFromScoopManifest(
-            R"({"version":"1.5.6","homepage":"https://github.com/yuan278501381/Tools3000"})"),
+            R"({"version":"1.5.6","homepage":"https://github.com/liu200833099/EisbarTools"})"),
         "1.5.6");
     EXPECT_EQ(
         UpdateChecker::parseLatestVersionFromScoopManifest(
@@ -1383,16 +1385,16 @@ TEST(UpdateCheckerTest, FallbackRedirectScoopAndAssetNamingContracts) {
     // 3. 标准官方发布资产命名规范（x64 / ARM64 x 安装包 / 便携包，与 deploy.ps1 与 pickBestAsset 对齐）
     EXPECT_EQ(
         UpdateChecker::buildStandardReleaseAssetName("1.5.6", /*portableMode=*/false, /*arm64=*/false),
-        "Tools3000-v1.5.6-Setup.exe");
+        "EisbarTools-v1.5.6-Setup.exe");
     EXPECT_EQ(
         UpdateChecker::buildStandardReleaseAssetName("v1.5.6", /*portableMode=*/true, /*arm64=*/false),
-        "Tools3000-v1.5.6-win-x64-portable.zip");
+        "EisbarTools-v1.5.6-win-x64-portable.zip");
     EXPECT_EQ(
         UpdateChecker::buildStandardReleaseAssetName("1.5.6", /*portableMode=*/false, /*arm64=*/true),
-        "Tools3000-v1.5.6-Setup-arm64.exe");
+        "EisbarTools-v1.5.6-Setup-arm64.exe");
     EXPECT_EQ(
         UpdateChecker::buildStandardReleaseAssetName("v1.5.6", /*portableMode=*/true, /*arm64=*/true),
-        "Tools3000-v1.5.6-win-arm64-portable.zip");
+        "EisbarTools-v1.5.6-win-arm64-portable.zip");
     EXPECT_TRUE(UpdateChecker::buildStandardReleaseAssetName("", false, false).empty());
     EXPECT_TRUE(UpdateChecker::buildStandardReleaseAssetName("../1.5.6", false, false).empty());
     EXPECT_TRUE(UpdateChecker::buildStandardReleaseAssetName("nightly", true, false).empty());
@@ -1476,10 +1478,12 @@ TEST(UpdateCheckerTest, InstallerSilentAutoRestartParametersAndNoSelfKillContrac
     if (!issPath.empty()) {
         std::ifstream ifs(issPath, std::ios::binary);
         const std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        EXPECT_EQ(content.find("/f /t /im Tools3000.exe"), std::string::npos)
+        EXPECT_EQ(content.find("/f /t /im EisbarTools.exe"), std::string::npos)
             << "installer.iss must never pass /t when killing Tools3000.exe (would self-terminate in-app updater)";
-        EXPECT_NE(content.find("PreClearProcessesBeforeRestartManager"), std::string::npos)
-            << "installer.iss must pre-clear stale processes before wpPreparing/RestartManager for legacy updaters";
+        EXPECT_NE(content.find("procedure StopRunningInstances();"), std::string::npos)
+            << "installer.iss must stop stale processes before installing files";
+        EXPECT_NE(content.find("function PrepareToInstall(var NeedsRestart: Boolean): String;"), std::string::npos);
+        EXPECT_NE(content.find("CloseApplications=no"), std::string::npos);
         EXPECT_NE(content.find("ShouldAutoLaunchAfterSilentUpgrade"), std::string::npos)
             << "installer.iss must auto-relaunch Tools3000.exe after in-app silent upgrade";
     }
@@ -1872,11 +1876,11 @@ TEST(TrayIconTest, ProductionClassStateMachineAndCallbacks) {
     EXPECT_TRUE(tray.isGesturePaused());
     EXPECT_TRUE(tray.tooltip().find(L"暂停") != std::wstring::npos ||
                 tray.tooltip().find(L"Paused") != std::wstring::npos);
-    EXPECT_TRUE(tray.tooltip().find(L"Tools3000") != std::wstring::npos);
+    EXPECT_TRUE(tray.tooltip().find(L"EisbarTools") != std::wstring::npos);
 
     tray.setGesturePaused(false);
     EXPECT_FALSE(tray.isGesturePaused());
-    EXPECT_TRUE(tray.tooltip().find(L"Tools3000") != std::wstring::npos);
+    EXPECT_TRUE(tray.tooltip().find(L"EisbarTools") != std::wstring::npos);
 
     // 2. 主题自适应图标刷新测试 (确保高频刷新安全不崩溃)
     EXPECT_NO_THROW(tray.refreshThemeIcon());
@@ -5871,38 +5875,13 @@ TEST(CaptureDefaultEnabledContractTest, FreshInstallConfigAndInstallerCheckableA
 
     std::ifstream ifs(issPath);
     ASSERT_TRUE(ifs.is_open());
-    bool inComponents = false;
-    bool foundCapture = false;
-    bool captureHasFull = false;
-    bool captureHasCompact = false;
-    bool captureHasCheckableAlone = false;
-    bool foundOcrChild = false;
-    std::string line;
-    while (std::getline(ifs, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        const auto firstNonWs = line.find_first_not_of(" \t");
-        if (firstNonWs == std::string::npos || line[firstNonWs] == ';') continue;
-        const std::string trimmed = line.substr(firstNonWs);
-        if (trimmed.front() == '[') {
-            inComponents = (trimmed == "[Components]");
-            continue;
-        }
-        if (!inComponents) continue;
-        if (trimmed.find("Name: \"capture\"") != std::string::npos) {
-            foundCapture = true;
-            captureHasFull = trimmed.find("full") != std::string::npos;
-            captureHasCompact = trimmed.find("compact") != std::string::npos;
-            captureHasCheckableAlone = trimmed.find("checkablealone") != std::string::npos;
-        } else if (trimmed.find("Name: \"capture\\ocr_models\"") != std::string::npos) {
-            foundOcrChild = true;
-        }
-    }
-    EXPECT_TRUE(foundCapture);
-    EXPECT_TRUE(captureHasFull);
-    EXPECT_TRUE(captureHasCompact);
-    EXPECT_TRUE(foundOcrChild);
-    EXPECT_TRUE(captureHasCheckableAlone)
-        << "Parent component 'capture' has optional child 'capture\\ocr_models' and MUST set Flags: checkablealone";
+    const std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(content.find("[Components]"), std::string::npos)
+        << "The installer ships every module and must not override application defaults";
+    EXPECT_NE(content.find("plugins\\Plugin_*.dll"), std::string::npos);
+    EXPECT_NE(content.find("plugins\\*.plugin.json"), std::string::npos);
+    EXPECT_EQ(content.find("/plugins/capture/enabled"), std::string::npos);
+
 }
 
 TEST(PicasaViewerDefaultDisabledAndInstallerContractTest, DefaultDisabledInConfigAndUncheckedByDefaultInInstaller) {
@@ -5962,38 +5941,13 @@ TEST(PicasaViewerDefaultDisabledAndInstallerContractTest, DefaultDisabledInConfi
     ASSERT_TRUE(ifs.is_open());
     const std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
 
-    EXPECT_NE(content.find("chinesesimplified.CompPicasaViewer="), std::string::npos);
-    EXPECT_NE(content.find("english.CompPicasaViewer="), std::string::npos);
     EXPECT_NE(content.find("Tools3000_Picasa_Viewer.exe"), std::string::npos);
-    EXPECT_NE(content.find("--register-silent"), std::string::npos);
-    EXPECT_NE(content.find("--unregister-silent"), std::string::npos);
-    EXPECT_NE(content.find("IsPicasaViewerComponentSelected"), std::string::npos);
+    EXPECT_EQ(content.find("[Components]"), std::string::npos);
+    EXPECT_EQ(content.find("--register-silent"), std::string::npos)
+        << "Installing the viewer must not take over file associations";
+    EXPECT_EQ(content.find("--unregister-silent"), std::string::npos);
+    EXPECT_EQ(content.find("/plugins/picasa_viewer/enabled"), std::string::npos);
 
-    std::istringstream issStream(content);
-    bool inComponents = false;
-    bool foundPicasa = false;
-    bool picasaHasFull = false;
-    bool picasaHasCompact = false;
-    std::string line;
-    while (std::getline(issStream, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        const auto firstNonWs = line.find_first_not_of(" \t");
-        if (firstNonWs == std::string::npos || line[firstNonWs] == ';') continue;
-        const std::string trimmed = line.substr(firstNonWs);
-        if (trimmed.front() == '[') {
-            inComponents = (trimmed == "[Components]");
-            continue;
-        }
-        if (!inComponents) continue;
-        if (trimmed.find("Name: \"picasaviewer\"") != std::string::npos) {
-            foundPicasa = true;
-            picasaHasFull = trimmed.find("full") != std::string::npos;
-            picasaHasCompact = trimmed.find("compact") != std::string::npos;
-        }
-    }
-    EXPECT_TRUE(foundPicasa);
-    EXPECT_FALSE(picasaHasFull) << "picasaviewer MUST NOT be checked by default in 'full' install type";
-    EXPECT_FALSE(picasaHasCompact) << "picasaviewer MUST NOT be checked by default in 'compact' install type";
 }
 
 TEST(InstallerRebootGuardAndI18nTest, PfroSelfHealAndChineseRestartRadioContract) {
@@ -6032,20 +5986,14 @@ TEST(InstallerRebootGuardAndI18nTest, PfroSelfHealAndChineseRestartRadioContract
         ASSERT_TRUE(ifs.is_open());
         const std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
 
-        EXPECT_NE(content.find("function NextButtonClick(CurPageID: Integer): Boolean;"), std::string::npos);
-        EXPECT_NE(content.find("if CurPageID = wpReady then"), std::string::npos);
-        EXPECT_NE(content.find("ClearStaleAppPendingFileRenames(WizardDirValue);"), std::string::npos);
-        EXPECT_NE(content.find("'PendingFileRenameOperations'"), std::string::npos);
-        EXPECT_NE(content.find("'PendingFileRenameOperations2'"), std::string::npos);
-        EXPECT_NE(content.find("WriteExactMultiStringValue("), std::string::npos);
-        EXPECT_NE(content.find("ReadExactMultiStringValue("), std::string::npos);
-        EXPECT_EQ(content.find("RegWriteMultiStringValue("), std::string::npos)
-            << "RegWriteMultiStringValue truncates trailing empty REG_MULTI_SZ items in PFRO; must use WriteExactMultiStringValue";
-        EXPECT_NE(content.find("if (not ExistingInstallPresent) and (not NeedKillApp) and (not NeedKillService) and (not FilesLocked) then"), std::string::npos);
-        EXPECT_NE(content.find("EvacuateLockedFilesInTree("), std::string::npos);
-        EXPECT_NE(content.find("MoveFileExW("), std::string::npos);
-        EXPECT_NE(content.find("WizardForm.NoRadio.Checked := True;"), std::string::npos);
-        EXPECT_NE(content.find("WaitForProcessesAndFilesReleased(3500);"), std::string::npos);
+        EXPECT_NE(content.find("CloseApplications=no"), std::string::npos);
+        EXPECT_NE(content.find("RestartApplications=no"), std::string::npos);
+        EXPECT_NE(content.find("function PrepareToInstall(var NeedsRestart: Boolean): String;"), std::string::npos);
+        EXPECT_NE(content.find("procedure StopRunningInstances();"), std::string::npos);
+        EXPECT_NE(content.find("if WizardSilent() then"), std::string::npos);
+        EXPECT_EQ(content.find("PendingFileRenameOperations"), std::string::npos)
+            << "The independent installer must not edit system-wide pending rename operations";
+        EXPECT_EQ(content.find("/t /im EisbarTools.exe"), std::string::npos);
 
         // 严苛红线：[Files] 段 100% 禁用 restartreplace，从物理根源阻断 Inno Setup 置位重启标志与自动重启！
         std::istringstream issStream(content);
@@ -6224,8 +6172,10 @@ TEST(SessionIsolationTest, MultiSessionMutexWebViewSlotLeasesAndConcurrentAtomic
             std::ifstream mainIfs(repoRoot / L"src" / L"main.cpp", std::ios::binary);
             ASSERT_TRUE(mainIfs.is_open());
             const std::string mainSrc((std::istreambuf_iterator<char>(mainIfs)), std::istreambuf_iterator<char>());
-            EXPECT_NE(mainSrc.find("Local\\\\Tools3000_SingleInstance_Mutex"), std::string::npos);
             EXPECT_NE(mainSrc.find("SessionIsolation::buildSingleInstanceMutexName"), std::string::npos);
+            EXPECT_NE(mainSrc.find("CreateMutexExW("), std::string::npos);
+            EXPECT_NE(mainSrc.find("&security, mutexName.c_str()"), std::string::npos);
+            EXPECT_EQ(mainSrc.find("Global\\\\EisbarTools_SingleInstance_Mutex"), std::string::npos);
 
             std::ifstream issIfs(repoRoot / relIss, std::ios::binary);
             ASSERT_TRUE(issIfs.is_open());
@@ -6384,18 +6334,22 @@ TEST(UiI18nTest, SixteenLanguageResolutionCatalogLoadingAndInstallerContract) {
     EXPECT_STREQ(trWCstrFor(true, L"自动运镜", L"Auto Zoom"), L"自动运镜");
     EXPECT_FALSE(UiI18n::isCatalogLoadedForTest(UiLanguage::EnUS));
 
-    // 5. Inno Setup 16 语种安装器契约校验
+    // The native UI supports 16 languages; this independent installer offers three.
     std::ifstream issIfs(repoRoot / relIss, std::ios::binary);
     ASSERT_TRUE(issIfs.is_open());
     const std::string issSrc((std::istreambuf_iterator<char>(issIfs)), std::istreambuf_iterator<char>());
+    const auto languageStart = issSrc.find("[Languages]");
+    const auto languageEnd = issSrc.find("[CustomMessages]", languageStart);
+    ASSERT_NE(languageStart, std::string::npos);
+    ASSERT_NE(languageEnd, std::string::npos);
+    const auto installerLanguages = issSrc.substr(languageStart, languageEnd - languageStart);
     for (const char* issLang : {
-             "Name: \"english\"", "Name: \"chinesesimplified\"", "Name: \"chinesetraditional\"",
-             "Name: \"japanese\"", "Name: \"korean\"", "Name: \"russian\"",
-             "Name: \"brazilianportuguese\"", "Name: \"spanish\"",
-             "Name: \"german\"", "Name: \"french\"", "Name: \"polish\"", "Name: \"turkish\"",
-             "Name: \"vietnamese\"", "Name: \"italian\"", "Name: \"indonesian\"", "Name: \"arabic\""}) {
-        EXPECT_NE(issSrc.find(issLang), std::string::npos) << issLang;
+             "Name: \"english\"", "Name: \"chinesesimplified\"", "Name: \"chinesetraditional\""}) {
+        EXPECT_NE(installerLanguages.find(issLang), std::string::npos) << issLang;
     }
+    size_t languageCount = 0;
+    for (size_t pos = 0; (pos = installerLanguages.find("Name:", pos)) != std::string::npos; pos += 5) ++languageCount;
+    EXPECT_EQ(languageCount, 3u);
     EXPECT_TRUE(std::filesystem::exists(repoRoot / L"resources" / L"installer" / L"ChineseTraditional.isl", ec));
     EXPECT_TRUE(std::filesystem::exists(repoRoot / L"resources" / L"installer" / L"Vietnamese.isl", ec));
     EXPECT_TRUE(std::filesystem::exists(repoRoot / L"resources" / L"installer" / L"Indonesian.isl", ec));
@@ -8560,16 +8514,16 @@ TEST(UpdateCheckerTest, PortableDetectionAndRealInPlaceHotUpdateE2E) {
     std::filesystem::create_directories(newPayloadDir / L"data", ec);
     std::filesystem::create_directories(updatesDir, ec);
 
-    { std::ofstream(portableDir / L"Tools3000.exe", std::ios::binary) << "OLD_EXE_1.4.4"; }
+    { std::ofstream(portableDir / L"EisbarTools.exe", std::ios::binary) << "OLD_EXE_1.4.4"; }
     { std::ofstream(portableDir / L"plugins" / L"Plugin_Capture.dll", std::ios::binary) << "OLD_DLL"; }
     { std::ofstream(portableDir / L".tools3000" / L"config" / L"config.json", std::ios::binary) << "{\"keep\":true}"; }
     { std::ofstream(portableDir / L"portable_data" / L"notes.txt", std::ios::binary) << "USER_PRIVATE_DATA"; }
 
-    { std::ofstream(newPayloadDir / L"Tools3000.exe", std::ios::binary) << "NEW_EXE_1.4.6"; }
+    { std::ofstream(newPayloadDir / L"EisbarTools.exe", std::ios::binary) << "NEW_EXE_1.4.6"; }
     { std::ofstream(newPayloadDir / L"plugins" / L"Plugin_Capture.dll", std::ios::binary) << "NEW_DLL_1.4.6"; }
     { std::ofstream(newPayloadDir / L"data" / L"should_be_skipped.txt", std::ios::binary) << "SKIP_ME"; }
 
-    const auto zipPath = updatesDir / L"Tools3000-v1.4.6-win-x64-portable.zip";
+    const auto zipPath = updatesDir / L"EisbarTools-v1.4.6-win-x64-portable.zip";
     // 用系统原生 .NET ZipFile 打包含 portable.flag 的真实便携 ZIP
     std::wstring packCmd =
         L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
@@ -8611,13 +8565,15 @@ TEST(UpdateCheckerTest, PortableDetectionAndRealInPlaceHotUpdateE2E) {
     };
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (std::chrono::steady_clock::now() < deadline) {
-        if (readAll(portableDir / L"Tools3000.exe") == "NEW_EXE_1.4.6") {
+        if (readAll(portableDir / L"EisbarTools.exe") == "NEW_EXE_1.4.6" &&
+            readAll(portableDir / L"plugins" / L"Plugin_Capture.dll") == "NEW_DLL_1.4.6" &&
+            std::filesystem::exists(portableDir / L"portable.flag", ec)) {
             break;
         }
         Sleep(150);
     }
 
-    EXPECT_EQ(readAll(portableDir / L"Tools3000.exe"), "NEW_EXE_1.4.6");
+    EXPECT_EQ(readAll(portableDir / L"EisbarTools.exe"), "NEW_EXE_1.4.6");
     EXPECT_EQ(readAll(portableDir / L"plugins" / L"Plugin_Capture.dll"), "NEW_DLL_1.4.6");
     EXPECT_TRUE(std::filesystem::exists(portableDir / L"portable.flag", ec));
     // 严格保护全部用户数据目录：未覆盖、未删除、白名单跳过 ZIP 中 data/

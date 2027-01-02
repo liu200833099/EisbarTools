@@ -235,9 +235,10 @@ if ([string]::IsNullOrWhiteSpace($VcpkgRoot)) {
     if ([string]::IsNullOrWhiteSpace($LocalAppDataRoot)) {
         throw "无法确定当前用户的 LocalAppData 目录；请显式传入 -VcpkgRoot。"
     }
+    $PinnedVcpkgRoot = Join-Path $LocalAppDataRoot "Tools3000-BuildTools\vcpkg-$($VcpkgBaseline.Substring(0,8))"
     $UserVcpkgRoot = Join-Path $LocalAppDataRoot "Tools3000-BuildTools\vcpkg"
     $LegacyUserVcpkgRoot = Join-Path $LocalAppDataRoot "Tools3000\vcpkg"
-    $VcpkgCandidates = @($env:VCPKG_ROOT, "C:\vcpkg", $UserVcpkgRoot, $LegacyUserVcpkgRoot) |
+    $VcpkgCandidates = @($env:VCPKG_ROOT, $PinnedVcpkgRoot, "C:\vcpkg", $UserVcpkgRoot, $LegacyUserVcpkgRoot) |
         Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
         Select-Object -Unique
     $VcpkgRoot = $VcpkgCandidates | Where-Object {

@@ -1,6 +1,6 @@
 {
   "name": "tools3000-ui",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "license": "GPL-3.0-only",
   "private": true,
   "type": "module",
@@ -14,7 +14,7 @@
     "lint:eslint": "eslint . --cache --cache-location ./node_modules/.tmp/.eslintcache",
     "lint:gates": "node scripts/run-static-gates.mjs",
     "lint": "npm run lint:eslint && npm run lint:gates",
-    "test": "vitest run",
+    "test": "vitest run --maxWorkers=2",
     "test:smart": "node ../scripts/cat-tia/engine.mjs --mode smart",
     "test:affected": "node ../scripts/cat-tia/engine.mjs --mode affected",
     "test:status": "node ../scripts/cat-tia/engine.mjs --mode status",

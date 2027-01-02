@@ -2,9 +2,11 @@
  * SystemAutoPage.tsx — Multi-monitor CCD scheduler & wired-drop WiFi failover
  * ───────────────────────────────────────────────────────────────────────────── */
 
-import { useCallback, useEffect, useState, type FC } from 'react';
+import { type FC } from 'react';
 import { Monitor, Play, Save, Wifi } from 'lucide-react';
 import { toast } from 'sonner';
+import { OmniLoadError } from '../components/OmniLoadError';
+import { useOmniState } from '../hooks/useOmniState';
 import { useTranslation } from 'react-i18next';
 import {
   Button,
@@ -63,23 +65,19 @@ const WEEKDAY_KEYS = [
 
 export const SystemAutoPage: FC = () => {
   const { t } = useTranslation();
-  const [state, setState] = useState<SystemAutoState | null>(null);
+  const { state, setState, loadFailed, loadState } = useOmniState<SystemAutoState>('systemAuto');
 
-  const loadState = useCallback(async () => {
-    const res = await bridgeRequest<SystemAutoState>('omni.systemAuto.getState', undefined, { silent: true });
-    if (res) setState(res);
-  }, []);
-
-  useEffect(() => {
-    void loadState();
-  }, [loadState]);
-
+  if (loadFailed) return <OmniLoadError retry={loadState} />;
   if (!state) return <PageSkeleton />;
 
   const savePatch = async (patch: Record<string, unknown>) => {
-    await bridgeRequest('omni.systemAuto.setSettings', patch);
+    // The bridge dispatches the success/failure notification for setSettings.
+    try {
+      await bridgeRequest('omni.systemAuto.setSettings', patch);
+    } catch {
+      // Recover the actual settings after a rejected write as well.
+    }
     await loadState();
-    toast.success(t('omni.saved'));
   };
 
   const handleSaveSnapshot = async (snapshotFile: string, name: string) => {

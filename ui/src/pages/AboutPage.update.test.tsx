@@ -193,24 +193,18 @@ describe('AboutPage update check error handling & toast deduplication', () => {
     );
   });
 
-  it('opens both comparison hub and public live stats cards with resolved language and theme', async () => {
-    document.documentElement.setAttribute('data-theme', 'light');
+  it('opens the maintained project, license and author links without telemetry pages', async () => {
     const openSpy = vi.spyOn(bridge, 'openExternalUrl').mockResolvedValue(true);
-
-    await act(async () => {
-      render(<AboutPage />);
-    });
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('about-open-compare'));
-    });
-    expect(openSpy).toHaveBeenCalledWith('https://tools3000.org/compare.html?lang=zh&theme=light');
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('about-open-public-stats'));
-    });
-    expect(openSpy).toHaveBeenCalledWith('https://tools3000.org/stats.html?lang=zh&theme=light');
-
-    document.documentElement.removeAttribute('data-theme');
+    await act(async () => { render(<AboutPage />); });
+    const author = 'https://github.com/liu200833099';
+    const project = author + '/EisbarTools';
+    const links = screen.getAllByRole('link');
+    for (const href of [author, project, project + '/blob/main/LICENSE']) {
+      const link = links.find(el => el.getAttribute('href') === href);
+      expect(link).toBeDefined();
+      fireEvent.click(link!);
+      expect(openSpy).toHaveBeenLastCalledWith(href);
+    }
+    expect(links.some(el => /stats\.html|compare\.html/.test(el.getAttribute('href') ?? ''))).toBe(false);
   });
 });

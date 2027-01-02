@@ -115,7 +115,7 @@ export const Sidebar: FC<SidebarProps> = ({
     const hasUpdate = Boolean(st.hasUpdate);
     const badgeVisible = typeof st.badgeVisible === 'boolean'
       ? st.badgeVisible
-      : (hasUpdate && !Boolean(st.dismissed));
+      : (hasUpdate && !st.dismissed);
     setUpdateBadge({
       hasUpdate,
       badgeVisible,

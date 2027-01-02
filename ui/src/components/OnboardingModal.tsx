@@ -48,14 +48,9 @@ export const OnboardingModal: FC<Props> = ({ onComplete }) => {
   }, [onComplete]);
 
   useEffect(() => {
-    titleRefs.current[step]?.focus();
-  }, [step]);
-
-  useEffect(() => {
     const previousFocus = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null;
-    const initialFocusFrame = requestAnimationFrame(() => titleRefs.current[0]?.focus());
     const focusableSelector = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
     const onKeyDown = (event: KeyboardEvent) => {
@@ -86,11 +81,16 @@ export const OnboardingModal: FC<Props> = ({ onComplete }) => {
 
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      cancelAnimationFrame(initialFocusFrame);
       window.removeEventListener('keydown', onKeyDown);
       previousFocus?.focus();
     };
   }, []);
+
+  // Capture the opener before moving focus. A delayed initial focus could
+  // otherwise put focus back on the hidden first step after fast navigation.
+  useEffect(() => {
+    titleRefs.current[step]?.focus();
+  }, [step]);
 
   const next = () => {
     if (step < TOTAL_STEPS - 1) setStep(step + 1);

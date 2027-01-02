@@ -25,6 +25,7 @@
 #include "capture/PinImageContextMenu.h"
 #include "capture/StudioSingleLineEditor.h"
 #include "capture/InPlaceTranslateEngine.h"
+#include "capture_test_windows.h"
 
 TEST(CaptureBackendTest, Direct3DAndGdiSmoke) {
     const auto capabilities = tools3000::capture::captureBackendCapabilities();
@@ -1225,7 +1226,7 @@ TEST(PinWindowTest, LiveWindowKeyboardRotationFlipAndFoldIntegration) {
         HMODULE mod = nullptr;
         tools3000::core::IPlugin* plugin = nullptr;
         ~PluginCleanupGuard() {
-            while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+            while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
                 SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
                 if (IsWindow(existing)) DestroyWindow(existing);
             }
@@ -1234,7 +1235,7 @@ TEST(PinWindowTest, LiveWindowKeyboardRotationFlipAndFoldIntegration) {
         }
     } cleanupGuard{hMod, capturePlugin};
 
-    while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+    while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
         SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
         if (IsWindow(existing)) DestroyWindow(existing);
     }
@@ -1267,7 +1268,7 @@ TEST(PinWindowTest, LiveWindowKeyboardRotationFlipAndFoldIntegration) {
     const std::string resp = bridge.handleMessage(req.dump());
     EXPECT_NE(resp.find("\"success\":true"), std::string::npos);
 
-    HWND pinHwnd = FindWindowW(L"Tools3000_PinWindow", nullptr);
+    HWND pinHwnd = findCaptureTestWindow(L"Tools3000_PinWindow");
     ASSERT_NE(pinHwnd, nullptr);
     ASSERT_TRUE(IsWindowVisible(pinHwnd));
 
@@ -8224,33 +8225,43 @@ TEST(CaptureLifecycleAndGhostWindowTest, ShortcutHintOverlayBottomLeftPositionAn
         tbState.options.showShortcutHints = true;
         const LONG workW = mi.rcWork.right - mi.rcWork.left;
         const LONG workH = mi.rcWork.bottom - mi.rcWork.top;
-        const D2D1_SIZE_F surf = D2D1::SizeF(static_cast<float>(workW), static_cast<float>(workH));
-        D2D1_RECT_F maxSel = D2D1::RectF(0.0f, 0.0f, surf.width, surf.height);
+        // Production capture layouts use virtual-desktop canvas coordinates,
+        // including a monitor's offset when another monitor is left/above it.
+        const int virtualX = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int virtualY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const float canvasLeft = static_cast<float>(mi.rcWork.left - virtualX);
+        const float canvasTop = static_cast<float>(mi.rcWork.top - virtualY);
+        const D2D1_SIZE_F surf = D2D1::SizeF(
+            static_cast<float>(GetSystemMetrics(SM_CXVIRTUALSCREEN)),
+            static_cast<float>(GetSystemMetrics(SM_CYVIRTUALSCREEN)));
+        const D2D1_RECT_F maxSel = D2D1::RectF(
+            canvasLeft, canvasTop, canvasLeft + workW, canvasTop + workH);
+        tbState.monitorCanvasRects.push_back(maxSel);
         rebuildCaptureToolbar(tbState, maxSel, surf);
 
         RECT priRectScreen{
-            mi.rcWork.left + static_cast<LONG>(tbState.primaryToolbarRect.left),
-            mi.rcWork.top + static_cast<LONG>(tbState.primaryToolbarRect.top),
-            mi.rcWork.left + static_cast<LONG>(tbState.primaryToolbarRect.right),
-            mi.rcWork.top + static_cast<LONG>(tbState.primaryToolbarRect.bottom)
+            virtualX + static_cast<LONG>(tbState.primaryToolbarRect.left),
+            virtualY + static_cast<LONG>(tbState.primaryToolbarRect.top),
+            virtualX + static_cast<LONG>(tbState.primaryToolbarRect.right),
+            virtualY + static_cast<LONG>(tbState.primaryToolbarRect.bottom)
         };
         RECT sideRectScreen{
-            mi.rcWork.left + static_cast<LONG>(tbState.selectionSideRect.left),
-            mi.rcWork.top + static_cast<LONG>(tbState.selectionSideRect.top),
-            mi.rcWork.left + static_cast<LONG>(tbState.selectionSideRect.right),
-            mi.rcWork.top + static_cast<LONG>(tbState.selectionSideRect.bottom)
+            virtualX + static_cast<LONG>(tbState.selectionSideRect.left),
+            virtualY + static_cast<LONG>(tbState.selectionSideRect.top),
+            virtualX + static_cast<LONG>(tbState.selectionSideRect.right),
+            virtualY + static_cast<LONG>(tbState.selectionSideRect.bottom)
         };
         hint.updateAvoidance({ priRectScreen, sideRectScreen });
         RECT afterToolbarAvoid = hint.getBounds();
 
         if (workW >= 1400 && workH >= 800) {
-            EXPECT_GE(tbState.primaryToolbarRect.left, 340.0f);
+            EXPECT_GE(tbState.primaryToolbarRect.left - canvasLeft, 340.0f);
             EXPECT_EQ(afterToolbarAvoid.left, restoredBounds.left);
             EXPECT_EQ(afterToolbarAvoid.top, restoredBounds.top);
             EXPECT_GT(afterToolbarAvoid.bottom, midY);
         } else {
-            EXPECT_GE(tbState.primaryToolbarRect.left, 0.0f);
-            EXPECT_LE(tbState.primaryToolbarRect.right, surf.width + 1.0f);
+            EXPECT_GE(tbState.primaryToolbarRect.left, canvasLeft);
+            EXPECT_LE(tbState.primaryToolbarRect.right, canvasLeft + workW + 1.0f);
             EXPECT_GE(afterToolbarAvoid.left, mi.rcWork.left);
             EXPECT_LE(afterToolbarAvoid.right, mi.rcWork.right);
             EXPECT_GE(afterToolbarAvoid.top, mi.rcWork.top);
@@ -10112,7 +10123,7 @@ TEST(CapturePluginIntegrationTest, HistoryCopySaveAsOcrSelectionAndDpiChangedPla
         HMODULE mod = nullptr;
         tools3000::core::IPlugin* plugin = nullptr;
         ~PluginCleanupGuard() {
-            while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+            while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
                 SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
                 if (IsWindow(existing)) DestroyWindow(existing);
             }
@@ -10227,7 +10238,7 @@ TEST(CapturePluginIntegrationTest, HistoryCopySaveAsOcrSelectionAndDpiChangedPla
         });
         EXPECT_TRUE(pinned.value("success", false));
 
-        HWND pinHwnd = FindWindowW(L"Tools3000_PinWindow", nullptr);
+        HWND pinHwnd = findCaptureTestWindow(L"Tools3000_PinWindow");
         ASSERT_NE(pinHwnd, nullptr);
 
         const auto ocrState = invokeRpc(731, "capture.inspectPinOcrState", {
@@ -10384,7 +10395,7 @@ TEST(CapturePluginIntegrationTest, HistoryCopySaveAsOcrSelectionAndDpiChangedPla
         EXPECT_EQ(afterEdit2.value("sampleG", 0), 95);
         EXPECT_EQ(afterEdit2.value("sampleR", 0), 45);
 
-        if (HWND pinHwnd = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+        if (HWND pinHwnd = findCaptureTestWindow(L"Tools3000_PinWindow")) {
             SendMessageW(pinHwnd, WM_KEYDOWN, VK_ESCAPE, 0);
         }
         std::error_code ec;
@@ -10792,7 +10803,7 @@ TEST(PinWindowUiPolishRegressionTest, TooltipDynamicWidthFoldRgnAndUltraNarrowOc
         HMODULE mod = nullptr;
         tools3000::core::IPlugin* plugin = nullptr;
         ~PluginCleanupGuard() {
-            while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+            while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
                 SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
                 if (IsWindow(existing)) DestroyWindow(existing);
             }
@@ -10801,7 +10812,7 @@ TEST(PinWindowUiPolishRegressionTest, TooltipDynamicWidthFoldRgnAndUltraNarrowOc
         }
     } cleanupGuard{hMod, capturePlugin};
 
-    while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+    while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
         SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
         if (IsWindow(existing)) DestroyWindow(existing);
     }
@@ -10836,7 +10847,7 @@ TEST(PinWindowUiPolishRegressionTest, TooltipDynamicWidthFoldRgnAndUltraNarrowOc
     });
     ASSERT_TRUE(pinned.value("success", false));
 
-    HWND pinHwnd = FindWindowW(L"Tools3000_PinWindow", nullptr);
+    HWND pinHwnd = findCaptureTestWindow(L"Tools3000_PinWindow");
     ASSERT_NE(pinHwnd, nullptr);
 
     // 注入 OCR 文字选区并强制重绘 16x16 极窄贴图窗口：不得因 size.width < pillW + 12*dpiScale 触发 std::clamp 崩溃
@@ -11253,7 +11264,7 @@ TEST(MicroGlassNotePinTest, CompactSingleLineNoteVerticalStackingAndExactCopy) {
         HMODULE mod = nullptr;
         tools3000::core::IPlugin* plugin = nullptr;
         ~PluginCleanupGuard() {
-            while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+            while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
                 SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
                 if (IsWindow(existing)) DestroyWindow(existing);
             }
@@ -11262,7 +11273,7 @@ TEST(MicroGlassNotePinTest, CompactSingleLineNoteVerticalStackingAndExactCopy) {
         }
     } cleanupGuard{hMod, capturePlugin};
 
-    while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+    while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
         SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
         if (IsWindow(existing)) DestroyWindow(existing);
     }
@@ -11303,7 +11314,7 @@ TEST(MicroGlassNotePinTest, CompactSingleLineNoteVerticalStackingAndExactCopy) {
     const auto pasted = invokeRpc(902, "capture.pasteAsPin", {});
     ASSERT_TRUE(pasted.value("success", false));
 
-    HWND pinHwnd = FindWindowW(L"Tools3000_PinWindow", nullptr);
+    HWND pinHwnd = findCaptureTestWindow(L"Tools3000_PinWindow");
     ASSERT_NE(pinHwnd, nullptr);
 
     HRGN probeRgn = CreateRectRgn(0, 0, 0, 0);
@@ -11628,6 +11639,7 @@ TEST(PinGroupManagementTest, PaletteShortcutsAndEndToEndGroupFilterAutoGroupDiss
     cfg.remove("/hotkeys/Screenshot");
     cfg.remove("/hotkeys/Pin Paste");
 
+    std::cout << "[PinGroupE2E] initialize plugin" << std::endl;
     ASSERT_TRUE(capturePlugin->initialize());
 
     struct PluginCleanupGuard {
@@ -11636,9 +11648,20 @@ TEST(PinGroupManagementTest, PaletteShortcutsAndEndToEndGroupFilterAutoGroupDiss
         std::string savedShot;
         std::string savedPinPaste;
         ~PluginCleanupGuard() {
-            while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
-                DestroyWindow(existing);
+            std::cout << "[PinGroupE2E] cleanup windows" << std::endl;
+            const nlohmann::json closeRequest = {
+                {"id", 968}, {"method", "capture.pinGroupControl"},
+                {"params", {{"closeAll", true}}}
+            };
+            const auto closeResponse = nlohmann::json::parse(
+                tools3000::core::MessageBridge::instance().handleMessage(closeRequest.dump()), nullptr, false);
+            if (closeResponse.is_object() && closeResponse.contains("result") && closeResponse["result"].is_object()) {
+                EXPECT_TRUE(closeResponse["result"].value("success", false));
+                EXPECT_EQ(closeResponse["result"].value("totalCount", -1), 0);
+            } else {
+                ADD_FAILURE() << "Pin group closeAll did not return an RPC result";
             }
+            EXPECT_EQ(findCaptureTestWindow(L"Tools3000_PinWindow"), nullptr);
             if (plugin) plugin->shutdown();
             if (mod) FreeLibrary(mod);
             auto& c = tools3000::core::ConfigManager::instance();
@@ -11659,7 +11682,9 @@ TEST(PinGroupManagementTest, PaletteShortcutsAndEndToEndGroupFilterAutoGroupDiss
     auto& bridge = tools3000::core::MessageBridge::instance();
     auto invokeRpc = [&](int id, const char* method, const nlohmann::json& params) -> nlohmann::json {
         nlohmann::json req = {{"id", id}, {"method", method}, {"params", params}};
+        std::cout << "[PinGroupE2E] RPC " << id << " " << method << std::endl;
         const std::string raw = bridge.handleMessage(req.dump());
+        std::cout << "[PinGroupE2E] completed " << id << std::endl;
         const auto parsed = nlohmann::json::parse(raw, nullptr, false);
         return parsed.is_object() && parsed.contains("result") ? parsed["result"] : parsed;
     };
@@ -12325,7 +12350,7 @@ TEST(PinWindowLazyOcrTest, DefersHeavyOcrOnCreateRotateFlipAndDeduplicatesInFlig
         HMODULE mod = nullptr;
         tools3000::core::IPlugin* plugin = nullptr;
         ~PluginCleanupGuard() {
-            while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+            while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
                 SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
                 if (IsWindow(existing)) DestroyWindow(existing);
             }
@@ -12334,7 +12359,7 @@ TEST(PinWindowLazyOcrTest, DefersHeavyOcrOnCreateRotateFlipAndDeduplicatesInFlig
         }
     } cleanupGuard{hMod, capturePlugin};
 
-    while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+    while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
         SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
         if (IsWindow(existing)) DestroyWindow(existing);
     }
@@ -12369,7 +12394,7 @@ TEST(PinWindowLazyOcrTest, DefersHeavyOcrOnCreateRotateFlipAndDeduplicatesInFlig
     });
     ASSERT_TRUE(pinned.value("success", false));
 
-    HWND pinHwnd = FindWindowW(L"Tools3000_PinWindow", nullptr);
+    HWND pinHwnd = findCaptureTestWindow(L"Tools3000_PinWindow");
     ASSERT_NE(pinHwnd, nullptr);
 
     // 1. 常规贴图创建、旋转 ('R')、水平翻转 ('H') 均绝不启动重型后台 OCR
@@ -12436,7 +12461,7 @@ TEST(PinWindowLazyOcrTest, GeneratedTextCardPreservesSelectAllAcrossRotateAndFli
         HMODULE mod = nullptr;
         tools3000::core::IPlugin* plugin = nullptr;
         ~PluginCleanupGuard() {
-            while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+            while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
                 SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
                 if (IsWindow(existing)) DestroyWindow(existing);
             }
@@ -12445,7 +12470,7 @@ TEST(PinWindowLazyOcrTest, GeneratedTextCardPreservesSelectAllAcrossRotateAndFli
         }
     } cleanupGuard{hMod, capturePlugin};
 
-    while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+    while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
         SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
         if (IsWindow(existing)) DestroyWindow(existing);
     }
@@ -12482,7 +12507,7 @@ TEST(PinWindowLazyOcrTest, GeneratedTextCardPreservesSelectAllAcrossRotateAndFli
     const auto pasted = invokeRpc(1911, "capture.pasteAsPin", nlohmann::json::object());
     ASSERT_TRUE(pasted.value("success", false));
 
-    HWND pinHwnd = FindWindowW(L"Tools3000_PinWindow", nullptr);
+    HWND pinHwnd = findCaptureTestWindow(L"Tools3000_PinWindow");
     ASSERT_NE(pinHwnd, nullptr);
 
     // 旋转 ('R') 与翻转 ('H') 文本字签后，合成 OCR 块必须同步重建宽高并维持 ocrReady=true，绝不退化失效
@@ -13183,7 +13208,7 @@ TEST(PinWindowDragFirstAndZeroOcclusionTest, SmallPinZeroToolbarOcclusionAndDrag
         std::filesystem::path p1;
         std::filesystem::path p2;
         ~CleanupGuard() {
-            while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+            while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
                 SendMessageW(existing, WM_KEYDOWN, VK_DELETE, 0);
                 if (IsWindow(existing)) DestroyWindow(existing);
             }
@@ -13195,7 +13220,7 @@ TEST(PinWindowDragFirstAndZeroOcclusionTest, SmallPinZeroToolbarOcclusionAndDrag
         }
     } cleanupGuard{hMod, capturePlugin, smallPng, largePng};
 
-    while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+    while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
         SendMessageW(existing, WM_KEYDOWN, VK_DELETE, 0);
         if (IsWindow(existing)) DestroyWindow(existing);
     }
@@ -13223,7 +13248,7 @@ TEST(PinWindowDragFirstAndZeroOcclusionTest, SmallPinZeroToolbarOcclusionAndDrag
         });
         ASSERT_TRUE(pinned.value("success", false));
 
-        HWND pinHwnd = FindWindowW(L"Tools3000_PinWindow", nullptr);
+        HWND pinHwnd = findCaptureTestWindow(L"Tools3000_PinWindow");
         ASSERT_NE(pinHwnd, nullptr);
         SetWindowPos(pinHwnd, nullptr, 300, 300, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
@@ -13314,7 +13339,7 @@ TEST(PinWindowDragFirstAndZeroOcclusionTest, SmallPinZeroToolbarOcclusionAndDrag
         });
         ASSERT_TRUE(pinned.value("success", false));
 
-        HWND pinHwnd = FindWindowW(L"Tools3000_PinWindow", nullptr);
+        HWND pinHwnd = findCaptureTestWindow(L"Tools3000_PinWindow");
         ASSERT_NE(pinHwnd, nullptr);
         SetWindowPos(pinHwnd, nullptr, 300, 300, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
@@ -14552,7 +14577,7 @@ TEST(CaptureBatch2InteractionUpgradeTest, FourEdgeKeyboardResizeAndPinHudGridAnd
             tools3000::core::IPlugin* plugin = nullptr;
             std::filesystem::path pngPath;
             ~PluginCleanupGuard() {
-                while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+                while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
                     SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
                     if (IsWindow(existing)) DestroyWindow(existing);
                 }
@@ -14567,7 +14592,7 @@ TEST(CaptureBatch2InteractionUpgradeTest, FourEdgeKeyboardResizeAndPinHudGridAnd
                              (L"tools3000_pin_batch2_hud_" + std::to_wstring(GetCurrentProcessId()) + L".png");
         PluginCleanupGuard cleanupGuard{hMod, capturePlugin, tempPng};
 
-        while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+        while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
             SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
             if (IsWindow(existing)) DestroyWindow(existing);
         }
@@ -14588,7 +14613,7 @@ TEST(CaptureBatch2InteractionUpgradeTest, FourEdgeKeyboardResizeAndPinHudGridAnd
         const std::string resp = tools3000::core::MessageBridge::instance().handleMessage(req.dump());
         ASSERT_NE(resp.find("\"success\":true"), std::string::npos);
 
-        HWND pinHwnd = FindWindowW(L"Tools3000_PinWindow", nullptr);
+        HWND pinHwnd = findCaptureTestWindow(L"Tools3000_PinWindow");
         ASSERT_NE(pinHwnd, nullptr);
 
         auto inspectPin = [&](int reqId, const nlohmann::json& params) -> nlohmann::json {
@@ -23869,7 +23894,7 @@ TEST(PinFloatingBarWindowTest, MultiPinHandoffCleansPreviousOwnerAndHandlesOverl
         tools3000::core::IPlugin* plugin = nullptr;
         std::filesystem::path file;
         ~HandoffCleanupGuard() {
-            while (HWND existing = FindWindowW(L"Tools3000_PinWindow", nullptr)) {
+            while (HWND existing = findCaptureTestWindow(L"Tools3000_PinWindow")) {
                 SendMessageW(existing, WM_KEYDOWN, VK_ESCAPE, 0);
                 if (IsWindow(existing)) DestroyWindow(existing);
             }

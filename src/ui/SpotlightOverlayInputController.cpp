@@ -427,6 +427,9 @@ void SpotlightOverlay::onMouseDown(int button, POINT pt) {
     }
 
     m_ripples.push_back(rip);
+    if (m_hwnd.load(std::memory_order_acquire) != nullptr && !isCompositorReady()) {
+        m_pendingAnimStartReanchor.store(true, std::memory_order_release);
+    }
     wakeRenderThread();
 }
 
@@ -683,12 +686,16 @@ void SpotlightOverlay::tickAnimation() {
     // 若冷启动（闲置 60s 释放后）首次触发 FadeIn，先在渲染线程完成 GPU 上下文预建并仅补偿真实冷建耗时，
     // 彻底消除冷启首帧直接跳到 progress≈0.3 的开场吞帧，同时绝不吞掉正常经过的时间流逝。
     std::chrono::steady_clock::duration coldInitCompensation{0};
+    std::chrono::steady_clock::time_point coldInitStart{};
+    std::chrono::steady_clock::time_point coldInitEnd{};
     if (m_pendingAnimStartReanchor.load(std::memory_order_acquire)) {
         if (m_hwnd.load(std::memory_order_acquire) != nullptr && !isCompositorReady()) {
             const auto initStart = std::chrono::steady_clock::now();
             std::lock_guard baseLock(m_baseMutex);
             if (!isCompositorReady() && initCompositorLocked()) {
-                coldInitCompensation = std::chrono::steady_clock::now() - initStart;
+                coldInitStart = initStart;
+                coldInitEnd = std::chrono::steady_clock::now();
+                coldInitCompensation = coldInitEnd - coldInitStart;
             }
         }
         m_pendingAnimStartReanchor.store(false, std::memory_order_release);
@@ -707,6 +714,15 @@ void SpotlightOverlay::tickAnimation() {
         if (coldInitCompensation > std::chrono::steady_clock::duration::zero() &&
             m_animState == AnimState::FadeIn) {
             m_animStartTime += coldInitCompensation;
+        }
+        if (coldInitCompensation > std::chrono::steady_clock::duration::zero()) {
+            // 首次点击水波纹的寿命从可绘制时开始；驱动冷建可能长于整段水波纹。
+            // 冷建期间新到达的点击只补偿其实际等待部分，时间戳不得推到未来。
+            for (auto& ripple : m_ripples) {
+                if (ripple.startTime < coldInitEnd) {
+                    ripple.startTime += coldInitEnd - (std::max)(ripple.startTime, coldInitStart);
+                }
+            }
         }
 
         // 1. 光标位置微采样：直接从底层操作系统极速获取光标 (开销仅 ~20ns)

@@ -147,7 +147,10 @@ function Get-AvailableHarnessHotkeys {
         }
     }
 }
-$exePath = Join-Path $ResolvedBinDirectory "Tools3000.exe"
+$exePath = Join-Path $ResolvedBinDirectory "EisbarTools.exe"
+if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+    $exePath = Join-Path $ResolvedBinDirectory "Tools3000.exe"
+}
 if (-not (Test-Path -LiteralPath $exePath)) {
     Write-Host "[ERROR] 未找到可执行文件 ($exePath)，请先执行 deploy.ps1 构建部署目录！" -ForegroundColor Red
     exit 1
@@ -195,7 +198,7 @@ function Test-IsHarnessExecutable($Process) {
 }
 
 function Get-HarnessProcesses {
-    return @(Get-Process -Name "Tools3000", "Tools3000_Service" `
+    return @(Get-Process -Name "EisbarTools", "Tools3000", "Tools3000_Service" `
         -ErrorAction SilentlyContinue | Where-Object { Test-IsHarnessExecutable $_ })
 }
 

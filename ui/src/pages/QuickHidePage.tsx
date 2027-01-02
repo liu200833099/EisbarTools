@@ -17,6 +17,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { OmniLoadError } from '../components/OmniLoadError';
+import { useOmniState } from '../hooks/useOmniState';
 import { useTranslation } from 'react-i18next';
 import {
   Button,
@@ -99,7 +101,6 @@ interface ScaleModalState {
 
 export const QuickHidePage: FC = () => {
   const { t } = useTranslation();
-  const [state, setState] = useState<QuickHideState | null>(null);
   const [procs, setProcs] = useState<RunningProc[]>([]);
   const [windows, setWindows] = useState<RunningWin[]>([]);
   const [newProc, setNewProc] = useState('');
@@ -107,22 +108,17 @@ export const QuickHidePage: FC = () => {
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [scaleModal, setScaleModal] = useState<ScaleModalState | null>(null);
 
-  const loadState = useCallback(async () => {
-    const st = await bridgeRequest<QuickHideState>('omni.quickHide.getState', undefined, { silent: true });
-    if (!st) return;
-    setState(st);
+  const loadList = useCallback(async (st: QuickHideState, current: () => boolean) => {
     if (st.listMode === 'window') {
       const wRes = await bridgeRequest<{ items?: RunningWin[] }>('omni.quickHide.listWindows', undefined, { silent: true });
-      if (Array.isArray(wRes?.items)) setWindows(wRes.items);
+      if (current() && Array.isArray(wRes?.items)) setWindows(wRes.items);
     } else {
       const pRes = await bridgeRequest<{ items?: RunningProc[] }>('omni.quickHide.listProcesses', undefined, { silent: true });
-      if (Array.isArray(pRes?.items)) setProcs(pRes.items);
+      if (current() && Array.isArray(pRes?.items)) setProcs(pRes.items);
     }
   }, []);
 
-  useEffect(() => {
-    void loadState();
-  }, [loadState]);
+  const { state, setState, loadState, loadFailed, patch } = useOmniState<QuickHideState>('quickHide', loadList);
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -142,12 +138,8 @@ export const QuickHidePage: FC = () => {
     void loadState();
   });
 
+  if (loadFailed) return <OmniLoadError retry={loadState} />;
   if (!state) return <PageSkeleton />;
-
-  const patch = async (partial: Partial<QuickHideState>) => {
-    setState((prev) => (prev ? { ...prev, ...partial } : prev));
-    await bridgeRequest('omni.quickHide.setSettings', partial);
-  };
 
   // 进程模式勾选：严格遵循原版逻辑——保留未运行的已配置进程，关键词命中项取消勾选进排除名单
   const toggleProcessRow = async (row: RunningProc) => {

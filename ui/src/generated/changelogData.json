@@ -1,13 +1,57 @@
 {
   "schemaVersion": 2,
-  "totalKnownReleases": 2,
-  "bundledCount": 2,
+  "totalKnownReleases": 3,
+  "bundledCount": 3,
   "releases": [
+    {
+      "version": "1.0.2",
+      "tag": "v1.0.2",
+      "kind": "patch",
+      "publishedAt": "2026-12-31T01:54:20.882Z",
+      "zh": {
+        "summary": "性能守护、快捷隐藏、屏幕放大镜和系统自动化页面在加载失败时会显示刷新按钮。保存设置失败时，页面会重新读取实际配置。",
+        "counts": {
+          "feature": 0,
+          "improvement": 0,
+          "fix": 1,
+          "total": 1
+        },
+        "sections": [
+          {
+            "title": "更新要点",
+            "category": "fix",
+            "items": [
+              "修复较早的加载结果可能覆盖刚修改的设置的问题。",
+              "改善首次使用引导中的键盘焦点切换，关闭引导后恢复原来的焦点。"
+            ]
+          }
+        ]
+      },
+      "en": {
+        "summary": "Performance, quick hide, magnifier and automation settings now offer a retry when loading fails. A failed save reloads the actual settings.",
+        "counts": {
+          "feature": 0,
+          "improvement": 1,
+          "fix": 0,
+          "total": 1
+        },
+        "sections": [
+          {
+            "title": "Highlights",
+            "category": "improvement",
+            "items": [
+              "Prevent delayed responses from overwriting newer settings.",
+              "Improve keyboard focus during onboarding and restore focus when the guide closes."
+            ]
+          }
+        ]
+      }
+    },
     {
       "version": "1.0.1",
       "tag": "v1.0.1",
       "kind": "patch",
-      "publishedAt": "2026-12-29T14:03:58.143Z",
+      "publishedAt": "2026-12-29T22:45:02+08:00",
       "zh": {
         "summary": "修复多显卡电脑手动切换布局时的 0x57 错误和定时布局失效，更新黄色扳手图标。",
         "counts": {

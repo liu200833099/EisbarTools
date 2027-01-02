@@ -174,6 +174,7 @@ function spawnCapture(
     env,
     timeoutMs = DEFAULT_SPAWN_TIMEOUT_MS,
     exitGraceMs = EXIT_PIPE_GRACE_MS,
+    nativeStackDump = false,
     heartbeatMs = 0,
     onHeartbeat = null,
   } = {}
@@ -235,28 +236,28 @@ function spawnCapture(
       timer = setTimeout(() => {
         if (settled) return;
         timedOut = true;
-        // 异步触发活体全线程调用栈抓取，期间事件循环持续抽干 stdout/stderr 管道，完成后再终结进程树
-        requestLiveStackDumpAsync(child.pid, () => {
+        const terminate = () => {
           if (settled) return;
-          setTimeout(() => {
-            if (settled) return;
-            const tail = extractTailLines(stdout, TIMEOUT_DIAG_TAIL_LINES);
-            const tailNote = tail ? `\n[DIAG] 超时前 stdout 最后 ${TIMEOUT_DIAG_TAIL_LINES} 行:\n${tail}` : '';
-            stderr += `\n[ERROR] [CAT-TIA] 子进程执行超时 (${Math.round(timeoutMs / 1000)}s)，已强制终止进程树 (PID=${child.pid})${tailNote}`;
-            killProcessTree(child.pid);
-            destroyPipes();
-            // 严禁在超时后继续阻塞等待 'close'：若孤儿孙进程在 Windows 上继承了匿名管道写端，
-            // 'close' 将永远不会触发，必须立即结算并返回超时码 124。
-            finish({
-              code: 124,
-              stdout,
-              stderr,
-              durationMs: Date.now() - startMs,
-              timedOut: true,
-              pipeDetached: true,
-            });
-          }, 250);
-        });
+          const tail = extractTailLines(stdout, TIMEOUT_DIAG_TAIL_LINES);
+          const tailNote = tail ? `\n[DIAG] 超时前 stdout 最后 ${TIMEOUT_DIAG_TAIL_LINES} 行:\n${tail}` : '';
+          stderr += `\n[ERROR] [CAT-TIA] 子进程执行超时 (${Math.round(timeoutMs / 1000)}s)，已强制终止进程树 (PID=${child.pid})${tailNote}`;
+          killProcessTree(child.pid);
+          destroyPipes();
+          // 严禁在超时后继续阻塞等待 'close'：若孤儿孙进程在 Windows 上继承了匿名管道写端，
+          // 'close' 将永远不会触发，必须立即结算并返回超时码 124。
+          finish({
+            code: 124,
+            stdout,
+            stderr,
+            durationMs: Date.now() - startMs,
+            timedOut: true,
+            pipeDetached: true,
+          });
+        };
+        // Only the native test harness owns stack-dump events. Spawning
+        // PowerShell for Node/Rust timeouts needlessly delays termination.
+        if (nativeStackDump) requestLiveStackDumpAsync(child.pid, () => setTimeout(terminate, 250));
+        else terminate();
       }, timeoutMs);
     }
 
@@ -411,6 +412,7 @@ async function executeCppUnit(unit) {
         TOOLS3000_TEST_MODE: '1',
       },
       timeoutMs,
+      nativeStackDump: true,
       heartbeatMs: isCi ? CI_HEARTBEAT_INTERVAL_MS : 0,
       onHeartbeat: isCi
         ? (elapsedMs, activeTest) => {
@@ -480,25 +482,28 @@ async function executeRustUnit(unit, { arch }) {
 }
 
 async function executeUiUnit(unit, { relatedFiles = null } = {}) {
+  // Full TypeScript/DOM suites need more time than an individual native unit,
+  // especially when bounded Vitest workers share a release build machine.
+  const uiSpawnOptions = { cwd: unit.uiDir, timeoutMs: 600_000 };
   let res;
   if (unit.id === 'ui:vitest' && Array.isArray(relatedFiles) && relatedFiles.length > 0) {
     if (process.platform === 'win32') {
       res = await spawnCapture('cmd.exe', ['/d', '/s', '/c', 'npx.cmd', 'vitest', 'related', '--run', '--passWithNoTests', ...relatedFiles], {
-        cwd: unit.uiDir,
+        ...uiSpawnOptions,
       });
     } else {
       res = await spawnCapture('npx', ['vitest', 'related', '--run', '--passWithNoTests', ...relatedFiles], {
-        cwd: unit.uiDir,
+        ...uiSpawnOptions,
       });
     }
   } else {
     if (process.platform === 'win32') {
       res = await spawnCapture('cmd.exe', ['/d', '/s', '/c', 'npm.cmd', 'run', unit.npmScript], {
-        cwd: unit.uiDir,
+        ...uiSpawnOptions,
       });
     } else {
       res = await spawnCapture('npm', ['run', unit.npmScript], {
-        cwd: unit.uiDir,
+        ...uiSpawnOptions,
       });
     }
   }

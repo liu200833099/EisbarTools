@@ -2,9 +2,11 @@
  * PerfGuardPage.tsx — Commit-memory forensics & non-activating taskbar perf bar
  * ───────────────────────────────────────────────────────────────────────────── */
 
-import { useCallback, useEffect, useState, type FC } from 'react';
+import { useState, type FC } from 'react';
 import { Camera, FolderOpen, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
+import { OmniLoadError } from '../components/OmniLoadError';
+import { useOmniState } from '../hooks/useOmniState';
 import { useTranslation } from 'react-i18next';
 import {
   Button,
@@ -50,18 +52,9 @@ interface PerfGuardState {
 
 export const PerfGuardPage: FC = () => {
   const { t } = useTranslation();
-  const [state, setState] = useState<PerfGuardState | null>(null);
+  const { state, setState, patch, loadFailed, loadState } = useOmniState<PerfGuardState>('perfGuard');
   const [topProcs, setTopProcs] = useState<TopProc[]>([]);
   const [capturing, setCapturing] = useState(false);
-
-  const loadState = useCallback(async () => {
-    const res = await bridgeRequest<PerfGuardState>('omni.perfGuard.getState', undefined, { silent: true });
-    if (res) setState(res);
-  }, []);
-
-  useEffect(() => {
-    void loadState();
-  }, [loadState]);
 
   useBridgeEvent('omni.perf.sample', (raw) => {
     const sample = raw as PerfLatest | null;
@@ -69,12 +62,8 @@ export const PerfGuardPage: FC = () => {
     setState((prev) => (prev ? { ...prev, latest: { ...prev.latest, ...sample } } : prev));
   });
 
+  if (loadFailed) return <OmniLoadError retry={loadState} />;
   if (!state) return <PageSkeleton />;
-
-  const patch = async (partial: Partial<PerfGuardState>) => {
-    setState((prev) => (prev ? { ...prev, ...partial } : prev));
-    await bridgeRequest('omni.perfGuard.setSettings', partial);
-  };
 
   const handleCaptureNow = async () => {
     setCapturing(true);

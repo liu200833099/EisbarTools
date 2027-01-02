@@ -2,6 +2,21 @@
 // test_gesture.inc — GESTURE 模块化单元测试集
 // ─────────────────────────────────────────────────────────────────────────────
 
+static HWND findCurrentProcessGestureOverlayWindow() {
+    HWND result = nullptr;
+    EnumWindows([](HWND hwnd, LPARAM context) -> BOOL {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid != GetCurrentProcessId()) return TRUE;
+        wchar_t className[128]{};
+        GetClassNameW(hwnd, className, 128);
+        if (std::wcscmp(className, L"Tools3000_GestureOverlay") != 0) return TRUE;
+        *reinterpret_cast<HWND*>(context) = hwnd;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&result));
+    return result;
+}
+
 
 // 喂入一串轨迹点, 返回识别出的方向编码 (无效手势返回空串)。
 static std::string recognize(std::initializer_list<TrackPoint> pts) {
@@ -3190,7 +3205,7 @@ TEST(GestureTrailOverlayTest, ExpandingDirtyRectAndZOrderTopmostRecovery) {
     // 惰性硬件合成器策略：冷启动未划手势前零 D3D11/DComp 分配，首次 beginTrail+addPoint 按需秒建
     EXPECT_FALSE(overlay.isCompositorReady());
 
-    HWND hwnd = FindWindowW(L"Tools3000_GestureOverlay", nullptr);
+    HWND hwnd = findCurrentProcessGestureOverlayWindow();
     ASSERT_NE(hwnd, nullptr);
     EXPECT_NE(GetPropW(hwnd, L"NonRudeHWND"), nullptr);
 
@@ -3213,7 +3228,10 @@ TEST(GestureTrailOverlayTest, ExpandingDirtyRectAndZOrderTopmostRecovery) {
     overlay.setRecognized(true);
     overlay.setLiveAction("→ [前进]");
     overlay.addPoint(620.0f, 420.0f);
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    // 合成器就绪先于首帧表面创建，冷 GPU 初始化后应等真实呈现完成。
+    for (int i = 0; i < 300 && !overlay.isVisible(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     EXPECT_TRUE(overlay.isVisible());
     overlay.endTrail("→ [前进]");
 
@@ -4197,7 +4215,7 @@ TEST(GestureAuditRegressionTest, ThreeVisualSwitchesRealHwndVisibilityMatrix) {
     auto& overlay = GestureTrailOverlay::instance();
     ASSERT_TRUE(overlay.initialize(GetModuleHandleW(nullptr)));
 
-    HWND hwnd = FindWindowW(L"Tools3000_GestureOverlay", nullptr);
+    HWND hwnd = findCurrentProcessGestureOverlayWindow();
     ASSERT_NE(hwnd, nullptr);
 
     auto waitUntil = [](auto predicate, int timeoutMs) -> bool {
@@ -4262,7 +4280,8 @@ TEST(GestureAuditRegressionTest, ThreeVisualSwitchesRealHwndVisibilityMatrix) {
     overlay.setRecognized(true);
     overlay.setLiveAction("SuppressedHint");
     EXPECT_TRUE(overlay.currentResultTextForTesting().empty());
-    ASSERT_TRUE(waitUntil([&]() { return overlay.isVisible() && IsWindowVisible(hwnd) != FALSE; }, 800));
+    // 文字提示使用 DCompSurface；首次轨迹还需单独创建 SwapChain，等待真实首帧。
+    ASSERT_TRUE(waitUntil([&]() { return overlay.isVisible() && IsWindowVisible(hwnd) != FALSE; }, 3000));
     overlay.endTrail("SuppressedHint");
     EXPECT_TRUE(overlay.currentResultTextForTesting().empty());
     EXPECT_TRUE(waitUntil([&]() { return !overlay.isVisible() && IsWindowVisible(hwnd) == FALSE; }, 300))
@@ -4593,7 +4612,7 @@ TEST(GestureAuditRegressionTest, Issue4DelayedTrailActivationZeroClickDotAndConf
     auto& engine = GestureEngine::instance();
     auto& overlay = GestureTrailOverlay::instance();
     ASSERT_TRUE(overlay.initialize(GetModuleHandleW(nullptr)));
-    HWND overlayHwnd = FindWindowW(L"Tools3000_GestureOverlay", nullptr);
+    HWND overlayHwnd = findCurrentProcessGestureOverlayWindow();
     ASSERT_NE(overlayHwnd, nullptr);
 
     const auto oldDefaultProfile = engine.getProfile("default");
@@ -5481,7 +5500,7 @@ TEST(GestureTrailOverlayTest, LocalHysteresisSwapChainLowVramAndZeroRedirection)
     ASSERT_TRUE(overlay.initialize(GetModuleHandleW(nullptr)));
     EXPECT_FALSE(overlay.isCompositorReady());
 
-    HWND hwnd = FindWindowW(L"Tools3000_GestureOverlay", nullptr);
+    HWND hwnd = findCurrentProcessGestureOverlayWindow();
     ASSERT_NE(hwnd, nullptr);
     const LONG_PTR actualEx = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     EXPECT_NE(actualEx & WS_EX_NOREDIRECTIONBITMAP, 0);
@@ -5489,10 +5508,14 @@ TEST(GestureTrailOverlayTest, LocalHysteresisSwapChainLowVramAndZeroRedirection)
     EXPECT_NE(actualEx & WS_EX_TRANSPARENT, 0);
 
     const auto tStart = std::chrono::steady_clock::now();
+    // 渲染器会补入真实光标尾点；以当前光标为局部原点，避免固定坐标与
+    // 用户光标之间的人造长线被误计为局部 1024px 视口回归。
+    POINT cursor{};
+    ASSERT_TRUE(GetCursorPos(&cursor));
     overlay.beginTrail();
-    overlay.addPoint(300.0f, 300.0f);
-    overlay.addPoint(420.0f, 360.0f);
-    for (int i = 0; i < 80 && !overlay.hasAllocatedSurfaces(); ++i) {
+    overlay.addPoint(static_cast<float>(cursor.x), static_cast<float>(cursor.y));
+    overlay.addPoint(static_cast<float>(cursor.x + 120), static_cast<float>(cursor.y + 60));
+    for (int i = 0; i < 300 && (!overlay.hasAllocatedSurfaces() || !overlay.isVisible()); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     EXPECT_TRUE(overlay.isCompositorReady());
@@ -5505,7 +5528,7 @@ TEST(GestureTrailOverlayTest, LocalHysteresisSwapChainLowVramAndZeroRedirection)
     EXPECT_GE(overlay.trailSurfaceTier(), 1);
 
     // 跨线程真实点击穿透断言：手势浮层可见期间 WindowFromPoint 绝不得命中手势窗口本身
-    const HWND hitDuringTrail = WindowFromPoint(POINT{360, 330});
+    const HWND hitDuringTrail = WindowFromPoint(POINT{cursor.x + 60, cursor.y + 30});
     EXPECT_NE(hitDuringTrail, hwnd) << "Gesture overlay must remain click-through across threads/processes";
 
     std::cout << "[GestureTrailSwapChain] tier=" << overlay.trailSurfaceTier()

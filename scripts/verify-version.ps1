@@ -98,6 +98,13 @@ $ResolvedBinaryDir = if (-not [string]::IsNullOrWhiteSpace($BinaryDir)) {
 } else {
     Join-Path $ProjectRoot "deploy_dist"
 }
+if ($RequireBinary) {
+    foreach ($name in 'EisbarTools.exe', 'Tools3000Core.dll', 'Tools3000_Service.exe') {
+        $info = (Get-Item -LiteralPath (Join-Path $ResolvedBinaryDir $name)).VersionInfo
+        $actual = "$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart)"
+        if ($actual -ne $Version) { throw "$name 版本 $actual 与 VERSION $Version 不一致" }
+    }
+}
 $ViewerExePath = Join-Path $ResolvedBinaryDir "Tools3000_Picasa_Viewer.exe"
 if (Test-Path -LiteralPath $ViewerExePath) {
     $ViewerVerInfo = (Get-Item -LiteralPath $ViewerExePath).VersionInfo

@@ -79,7 +79,8 @@ if (Test-Path -LiteralPath $pkgLockPath) {
         [System.IO.File]::WriteAllText($pkgLockPath, $lockUpdated, $utf8NoBom)
     }
 }
-Write-Host "[OK] 已同步版本号至 $Version (VERSION / ui/package.json / ui/package-lock.json)"
+& (Join-Path $RootDir 'scripts/sync-native-versions.ps1') -Version $Version
+Write-Host "[OK] 已同步主程序、前端和原生组件版本号至 $Version"
 
 # 3. 确保 docs/RELEASE_NOTES_vX.Y.Z.md 存在（供前端离线更新日志与 GitHub Release 正文使用）
 $docsDir = Join-Path $RootDir 'docs'
@@ -139,6 +140,8 @@ $mainExe = Join-Path $distDir 'EisbarTools.exe'
 if (-not (Test-Path -LiteralPath $mainExe -PathType Leaf)) {
     throw "未找到打包主程序: $mainExe，请先移除 -SkipBuild 完成编译。"
 }
+
+& (Join-Path $RootDir 'scripts/verify-version.ps1') -Tag $Tag -BinaryDir $distDir -RequireBinary
 
 # 5. 组装纯净便携发布包（与 UpdateChecker::buildStandardReleaseAssetName 命名 100% 对齐）
 Write-Step "打包标准便携发布资产"

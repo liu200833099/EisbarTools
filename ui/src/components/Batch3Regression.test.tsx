@@ -208,49 +208,12 @@ describe('Batch 3 Regression Suite (P-10 / U-12 / V-08 / C-05)', () => {
     window.removeEventListener('tools3000:navigate-deep', listener);
   });
 
-  it('[U-12] OnboardingModal dynamically hydrates live user hotkeys from hotkey.getAll and remote.getSettings', async () => {
-    bridgeSpy.mockImplementation(async (method: string) => {
-      if (method === 'hotkey.getAll') {
-        return [
-          { name: 'Toggle Search', shortcut: 'Ctrl+Space' },
-          { name: 'Screenshot', shortcut: 'Ctrl+Alt+A' },
-          { name: 'Record', shortcut: 'Alt+R' },
-          { name: 'OCR', shortcut: 'Alt+O' },
-        ];
-      }
-      if (method === 'remote.getSettings') {
-        return { emergencyShortcut: 'Ctrl+Alt+End' };
-      }
-      return {};
-    });
-
+  it('[U-12] keeps the two-step guide local without querying user hotkeys or remote settings', () => {
     const { container } = render(<OnboardingModal onComplete={vi.fn()} />);
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    // Advance from Welcome (step 0) to Core Shortcuts (step 1) using ArrowRight
-    await act(async () => {
-      fireEvent.keyDown(window, { key: 'ArrowRight' });
-    });
-
-    const text = container.textContent ?? '';
-    expect(text).toContain('Ctrl + Space');
-    expect(text).toContain('Ctrl + Alt + A');
-    expect(text).toContain('Alt + R');
-    expect(text).toContain('Alt + O');
-
-    // Step 2 右侧展厅切换到「演示与远控」标签后，同样动态水合 remote.getSettings 的防卡键快捷键
-    await act(async () => {
-      fireEvent.keyDown(window, { key: 'ArrowRight' });
-    });
-    const remoteTab = container.querySelector<HTMLButtonElement>('#onboarding-tab-present');
-    expect(remoteTab).not.toBeNull();
-    await act(async () => {
-      fireEvent.click(remoteTab!);
-    });
-    expect(container.textContent ?? '').toContain('Ctrl + Alt + End');
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(container.querySelector('.onboarding__step--active')?.textContent)
+      .toContain('onboarding.shortcutsSubtitle');
+    expect(bridgeSpy).not.toHaveBeenCalled();
   });
 
   it('[V-08] KeyboardHeatmap isolates Main Enter (0x0D) from Numpad Enter (0x10D) and removes <12px count pills', () => {
